@@ -1,10 +1,28 @@
-"""gen4399 —— 生成与校验符合 4399 注册规则的密码。
+"""gen4399 —— 4399 账号注册工具：生成/校验密码与用户名、准备并提交注册。
 
 快速开始::
 
-    from gen4399 import generate, validate, is_valid
+    from gen4399 import (
+        RegistrationProfile,
+        build_registration_fields,
+        check_registration_form,
+        check_username,
+        fetch_suggested_username,
+        generate,
+        generate_account,
+        generate_available_username,
+        generate_many,
+        generate_username,
+        get_form,
+        is_username_available,
+        is_valid,
+        prepare_registration,
+        submit_registration,
+        validate,
+        validate_username,
+    )
 
-    pw = generate()                 # 16 位随机密码
+    pw = generate()                 # 默认 16 位随机密码
     pw = generate(length=20)        # 20 位
     pw = generate(prefix="lg")      # 以 "lg" 开头的 16 位
     pw = generate(suffix="gz")      # 以 "gz" 结尾的 16 位
@@ -25,25 +43,23 @@
     generate_account()              # 返回 Account(username, password)
 
     # 注册表单：字段定义 + 提交前本地校验（不联网）
-    from gen4399 import check_registration_form, get_form
     print([f.name for f in get_form("web").fields])
     profile = RegistrationProfile("张三", "460206194611192084", qq="123456789")
     check_registration_form("abc12345", "Abc123456", profile=profile)
     build_registration_fields("abc12345", "Abc123456", profile=profile)
 
-    # 一键准备好整套注册数据
+    # 一键准备好整套注册数据（只准备；不会自动提交）
     bundle = prepare_registration(profile, path="unified", verify_username=False)
     print(bundle.as_text())
 
-    # 2.1.0+：真正的提交（web / unified 两条路径；库不会自动提交）
-    #   - dry_run=True  只拉表单、组装/加密，不发 POST，不创建账号（推荐先跑）
-    #   - dry_run=False 调用即真实提交（请仅使用本人真实身份，遵守 4399 用户协议）
-    #   - CLI 默认 dry-run，必须加 --yes 才发送 POST
-    result = submit_registration(bundle, dry_run=True)   # doctest: +SKIP
+    # 真实提交：必须显式调用 submit_registration（web / unified 两条路径）
+    # 调用即真实提交（请仅使用本人真实身份，遵守 4399 用户协议）
+    # CLI 的 submit / batch 与 scripts/make_account.py 同样是调用即提交。
+    result = submit_registration(bundle)                 # doctest: +SKIP
     print(result.kind)                                   # doctest: +SKIP
 
     is_valid("Abc12345")            # True
-    validate("123456")              # [Violation(code='all_digits', ...)]
+    validate("123456")              # 只有 all_digits 违规
 """
 
 from ._rules import (
@@ -219,8 +235,9 @@ __all__ = [
 #   gen4399.identity    姓名/身份证/QQ 校验
 #   gen4399.remote      远程错误类型、RetryPolicy、端点常量
 #   gen4399.submit      提交端点常量、UNIFIED_DROP_FIELDS
-#   gen4399.captcha     prompt/command/auto/matcher 四种识别回调
-#   gen4399.constants   规则版本 / 长度 / 端点 / unified 字段策略
+#   gen4399.captcha     prompt/command/auto/matcher/learning 等识别回调与字库工具
+#   gen4399.constants   规则版本 / 长度 / 端点 / unified 字段策略（含顶层未导出的
+#                       5 个字段策略/端点常量，见该模块说明）
 #   gen4399.transport   TransportOptions、build_transport
 #   gen4399.proxy       ProxyPool、ProxyError、normalize_proxy
 #   gen4399.ua          random_user_agent

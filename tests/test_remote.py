@@ -1,4 +1,11 @@
-"""gen4399.remote 单元测试（网络全部打桩，不真的发请求）。"""
+"""``gen4399.remote`` 单元测试（网络全部打桩，不真的发请求）。
+
+覆盖注册建议用户名的 HTML 解析与重试/本地回退、前后缀与去重批次、用户名
+可用性判定的三类 kind（available/taken/invalid）、``validate_input`` 的本地预检、重试次数与总时限、
+带可用性结果的批量获取、``generate_account``/``generate_available_username``
+的可见查重分支、账号保存权限、异常继承，以及请求 URL 中的 appId/level/
+regMode/username 参数。
+"""
 
 import unittest
 from unittest import mock

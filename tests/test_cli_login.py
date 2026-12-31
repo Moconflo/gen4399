@@ -1,4 +1,9 @@
-"""CLI `gen4399 login` 子命令测试。"""
+"""CLI ``gen4399 login`` 子命令测试。
+
+打桩 ``gen4399.login.login`` 或 ``getpass.getpass``：成功退出 0、被拒退出 1、
+远程错误退出 2，并覆盖 ``--json`` 输出、``--output DIR`` 写 ``login.json``
+与未传 ``--password`` 时的终端输入（EOF 视为读不到密码）。
+"""
 
 import importlib
 import contextlib
@@ -44,6 +49,25 @@ class TestLoginCommand(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('"kind": "success"', out)
         self.assertIn("Pauth", out)
+
+    def test_output_dir_writes_login_json(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        result = LoginResult(ok=True, kind="success", message="ok",
+                             username="abc", cookies=("Pauth",))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            importlib.import_module("gen4399.login"), "login", return_value=result
+        ):
+            code, _, _ = run([
+                "login", "abc", "--password", "pwd", "--output", tmp,
+            ])
+            path = Path(tmp) / "login.json"
+            data = json.loads(path.read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(data["kind"], "success")
+        self.assertEqual(data["cookies"], ["Pauth"])
 
     def test_network_error_exit_2(self):
         from gen4399.remote import RemoteError

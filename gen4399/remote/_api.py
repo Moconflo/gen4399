@@ -1,6 +1,8 @@
 """远程业务层：取服务端分配账号、查重、生成 Account。
 
-所有网络调用都经过 :mod:`gen4399.remote._http`。
+所有网络调用都经过 :mod:`gen4399.remote._http`。``transport`` 参数统一用来
+传递代理 / 随机 UA 配置；需要多个请求时，函数内部会在合适的位置复用同一个
+会话（具体范围见各函数说明）。
 """
 
 from __future__ import annotations
@@ -144,25 +146,35 @@ def fetch_suggested_username(
         app_id: 业务方 appId，默认 ``u4399``。
         level: 注册等级，默认 4。
         timeout: 单次请求超时（秒）。
-        retries: 总尝试次数（含首次）。
-        retry_delay: 首次重试间隔（秒），之后指数递增（5s、10s、20s…，
-            单次封顶 60s），并自动加 ±25% 抖动。实测该接口在 20 秒左右
-            间隔下成功率明显更高，需要时自行调大。
-        fallback_to_local: 拿不到服务端分配的用户名时，是否降级为本地
-            :func:`generate_username` 生成（默认 False，即抛异常）。
+        retries: 外层尝试轮数（含首次）。每轮内部还可能按 ``retry_policy``
+            再重试。
+        retry_delay: 首次重试间隔（秒），之后指数递增；退避基数单次封顶
+            60 秒，实际等待再加 0~25% 随机抖动。该接口有频率限制，需要时
+            自行调大。
+        fallback_to_local: 所有轮次都没拿到可用用户名（响应为空、格式不符或
+            被 verify_available 判为已占用）时，是否降级为本地
+            :func:`generate_username` 生成（默认 False，即抛异常）。网络/
+            超时异常不会触发降级，而是直接抛出。
         prefix: 加在服务端分配的用户名前面的固定前缀（只允许字母数字）。
         suffix: 加在后面的固定后缀（只允许字母数字）。
         verify_available: 拿到用户名后，是否再调用 ``isExist.do`` 确认它
-            仍然可注册（默认 False）。被占用时会继续重试。
+            仍然可注册（默认 False）。被占用时会记下原因并进入下一轮。
         retry_policy: 单次 HTTP 请求的重试策略，默认
             :data:`DEFAULT_FETCH_RETRY_POLICY`。
-        max_total_seconds: 整个调用的总时间预算（秒），默认不限制。
+        max_total_seconds: 整个调用的总时间预算（秒），默认不限制。预算
+            耗尽时抛 :class:`RemoteTimeoutError`（优先于本地降级）。
+        transport: 代理 / 随机 UA 配置；主循环的多轮请求与可选的二次查重复用
+            同一个会话（本地降级路径会另行建会话）。
 
     Returns:
-        服务端分配的用户名字符串（已用 :func:`validate_username` 校验格式）。
+        服务端分配的用户名字符串（最终结果已按 4399 规则校验）。
 
     Raises:
-        RemoteTimeoutError: 请求超时。
+        TypeError: ``retries`` 不是 int。
+        ValueError: ``retries < 1`` 或 ``max_total_seconds <= 0``。
+        InvalidPrefixError / InvalidSuffixError / InvalidLengthError:
+            前后缀不合法，或加上前后缀后用户名长度不合法。
+        RemoteTimeoutError: 请求超时，或超过 ``max_total_seconds`` 预算。
         RemoteHTTPError: HTTP 状态异常。
         RemoteParseError: 响应里没有可用的用户名（常见原因是被频率限制）。
         RemoteError: 其它网络错误。
@@ -292,10 +304,12 @@ def fetch_suggested_usernames(
     Args:
         count: 需要的数量，必须 >= 1。
         unique: 是否保证互不相同（默认 True）。为 True 时最多尝试
-            ``count * 3`` 次（该接口有频率限制，重复很常见）。
+            ``count * 3`` 次（该接口有频率限制，重复很常见）；为 False 时
+            只尝试 ``count`` 次，可能返回重复名字。
         with_availability: 为 True 时返回
-            ``list[UsernameAvailability]``（会对每个名字再查一次
-            ``isExist.do``，多消耗一次请求/名字）。
+            ``list[UsernameAvailability]``：取名字阶段不再逐个
+            ``verify_available``，等凑满 ``count`` 个后复用一个会话对每个名字
+            再查一次 ``isExist.do``（因此多消耗一次请求/名字）。
         其它参数同 :func:`fetch_suggested_username`。
 
     Returns:
@@ -303,8 +317,10 @@ def fetch_suggested_usernames(
         :class:`UsernameAvailability` 列表。
 
     Raises:
+        TypeError: ``count`` 不是 int。
         ValueError: ``count < 1``。
-        RemoteError: 尝试次数用尽仍凑不满 ``count`` 个不重复用户名。
+        RemoteError: 尝试次数用尽仍凑不满 ``count`` 个不重复用户名，或
+            ``with_availability=True`` 时 ``isExist.do`` 返回无法识别的响应。
         其它异常同 :func:`fetch_suggested_username`。
     """
     if not isinstance(count, int) or isinstance(count, bool):
@@ -377,16 +393,20 @@ def check_username(
         timeout: 请求超时（秒）。
         validate_input: 为 True 时先用本地规则快速校验，明显非法
             （长度/字符集）直接返回 ``kind="invalid"``，不发网络请求。
-        retry_policy: 单次 HTTP 请求的重试策略。
+        retry_policy: 单次 HTTP 请求的重试策略；默认
+            :data:`DEFAULT_CHECK_RETRY_POLICY`。
+        transport: 代理 / 随机 UA 配置。
+        _session: 内部复用会话参数；传入时直接用 ``session.get`` 发请求，
+            忽略 ``transport`` 与 ``retry_policy``。
 
     Returns:
         :class:`UsernameAvailability`，``.available`` 为 True 表示可注册，
-        ``.kind`` 为 ``available`` / ``taken`` / ``invalid`` 之一。
+        返回的 ``.kind`` 只会是 ``available`` / ``taken`` / ``invalid`` 之一。
 
     Raises:
         TypeError: ``username`` 不是 ``str``。
         RemoteParseError: 响应为空或像 HTML 错误页，无法判断可用性
-            （以前会静默当成"已被注册"，1.9.0 起改为显式报错）。
+            （不会把它静默当成「已被注册」）。
         RemoteError 子类: 网络失败。
 
     Examples:
@@ -472,7 +492,8 @@ def generate_available_username(
 ) -> str:
     """本地生成用户名，并用官方 ``isExist.do`` 自动确认它真的能注册。
 
-    本地随机名的冲突概率极低，通常第一次探测就通过。
+    每次生成后都会调用 :func:`check_username` 探测；只要返回可用就立即结束，
+    否则换下一个再试。
 
     Args:
         length: 用户名总长度 6~20，默认 12。
@@ -481,14 +502,17 @@ def generate_available_username(
         max_attempts: 最多生成并探测多少次。
         app_id: 业务方 appId，默认 ``u4399``。
         timeout: 单次查询超时（秒）。
-        retry_delay: 名字被占用时，换下一个之前的等待（秒）。
+        retry_delay: 探测结果为不可用时，换下一个之前的等待（秒）。
+        retry_policy: 单次 HTTP 请求的重试策略。
+        transport: 代理 / 随机 UA 配置，透传给 :func:`check_username`。
 
     Returns:
         一个经服务端确认「可注册」的用户名。
 
     Raises:
+        TypeError: ``max_attempts`` 不是 int。
         ValueError: ``max_attempts < 1``。
-        RemoteError: 查询失败，或 ``max_attempts`` 次都撞名/查询失败。
+        RemoteError: 查询失败，或 ``max_attempts`` 次都不可用。
 
     Examples:
         >>> name = generate_available_username()   # doctest: +SKIP
@@ -593,13 +617,16 @@ def generate_account(
 
     Args:
         verify_username: 是否调用官方接口确认账号名可注册（默认 True）。
-        username: 指定账号名；为 ``None`` 时自动生成。
+        username: 指定账号名；为 ``None`` 时自动生成。指定时不会再套用
+            ``prefix`` / ``suffix``。
         username_length: 自动生成账号名时的总长度，默认 12。
         password_length: 密码总长度，默认 16。
-        prefix / suffix: 账号名的固定前后缀。
-        max_attempts: 账号名被占用时最多重试几次。
+        prefix / suffix: 账号名的固定前后缀，只在自动生成账号名时生效。
+        max_attempts: 自动生成且 ``verify_username=True`` 时，最多尝试多少个
+            账号名。
         app_id: 业务方 appId。
         timeout: 查询账号名可用性的超时（秒）。
+        retry_policy: 查重请求的重试策略。
 
     Returns:
         :class:`Account`。
@@ -607,7 +634,8 @@ def generate_account(
     Raises:
         ValueError: 显式传入的 ``username`` 不符合 4399 规则
             （即使 ``verify_username=False`` 也会本地校验）。
-        RemoteError: ``verify_username=True`` 时查询失败，或名字一直不可用。
+        RemoteError: ``verify_username=True`` 时查询失败，显式用户名不可用，
+            或自动生成的名字一直不可用。
         InvalidLengthError / InvalidPrefixError / InvalidSuffixError:
             参数不合法。
 

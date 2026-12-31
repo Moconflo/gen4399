@@ -1,7 +1,6 @@
-"""scripts/make_account.py 的验证码参数透传测试：全部离线、不联网、不建号。
+"""``scripts/make_account.py`` 的验证码参数透传测试：全部离线、不联网、不建号。
 
-覆盖 2.3.0 新增的 ``--captcha-prompt / --captcha-cmd / --captcha-dir /
---captcha-attempts``：
+覆盖 ``--captcha-prompt / --captcha-cmd / --captcha-dir / --captcha-attempts``：
 
 * 参数解析（默认值 / 显式值 / 类型错误）；
 * ``make_solver`` 的组合结果原样传给 ``submit_registration(captcha=...)``，
@@ -10,7 +9,7 @@
 * ``--captcha-attempts 0/-1`` 不 mock 提交层，由库内真实校验抛
   ``ValueError`` → 退出码 2、无 traceback。
 
-不改动 ``tests/test_make_account.py`` 与 ``test_make_account_e2e.py``。
+提交层用成功结果打桩（脚本默认调用即提交，不再有 dry-run 结果）。
 """
 
 import contextlib
@@ -44,19 +43,18 @@ def _bundle() -> RegistrationBundle:
     )
 
 
-def _dry_run_result() -> SubmitResult:
+def _success_result() -> SubmitResult:
     return SubmitResult(
-        ok=False,
-        kind="dry_run",
-        message="dry-run：未发送 POST",
+        ok=True,
+        kind="success",
+        message="注册成功",
         username="abc12345",
         path="unified",
         app_id="u4399",
         endpoint="https://ptlogin.4399.com/ptlogin/register.do",
-        http_status=None,
+        http_status=200,
         encrypted_fields=("password",),
         field_names=("username", "password"),
-        dry_run=True,
     )
 
 
@@ -116,7 +114,7 @@ class TestCaptchaWiring(unittest.TestCase):
         self.addCleanup(p1.stop)
         p2 = mock.patch.object(
             make_account, "submit_registration",
-            return_value=_dry_run_result(),
+            return_value=_success_result(),
         )
         self.submit = p2.start()
         self.addCleanup(p2.stop)
@@ -204,7 +202,7 @@ class TestCaptchaAttemptsRealValidation(unittest.TestCase):
                 self.assertNotIn("Traceback", err)
                 self.assertFalse(Path("accounts.json").exists())
                 # 提交前就被拒绝，不应产生结果行
-                self.assertNotIn("DRY-RUN:", out)
+                self.assertNotIn("结果:", out)
 
 
 if __name__ == "__main__":

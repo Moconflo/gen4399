@@ -1,4 +1,10 @@
-"""gen4399.account：账号记录与落盘。"""
+"""``gen4399.account``：账号记录、落盘与本地账号文件辅助功能测试。
+
+覆盖 ``account_record`` 的字段与 ``created_at`` 覆盖、``append_account`` 的
+0600 权限/追加/损坏文件告警、``load_accounts`` 缺文件返回空列表，以及
+去重、CSV/JSONL 导出（默认密码脱敏）、统计分组、``check_accounts`` 和
+``apply_check_results``（模糊拒绝不标记为 dead）。全部离线。
+"""
 
 import importlib
 import json

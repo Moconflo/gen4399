@@ -1,8 +1,12 @@
-"""gen4399._captcha 的单元测试：人工输入 / 外部命令 / 图片落盘。
+"""``gen4399._captcha`` 的单元测试：人工输入 / 外部命令 / 图片落盘 / 自动选择。
 
-全部离线：外部命令测试用当前解释器 ``python3 -c`` 回显 stdin，
-不依赖真实 OCR 工具或网络。``prompt_captcha_solver`` 用 ``input_fn``
-打桩，不会阻塞在终端输入上。
+覆盖 prompt solver 的落盘权限与提示语、保存包装层、外部命令 solver 的
+stdin/stdout 与错误、``make_solver`` 的优先级、auto solver 的「内置 matcher →
+本机 OCR → 人工」回退、缩放、内置 60×30 识别器与 ImageMagick 解码路径。
+
+全部离线：外部命令测试用当前解释器 ``python3 -c`` 回显 stdin，不依赖真实
+OCR 工具或网络；``prompt_captcha_solver`` 用 ``input_fn`` 打桩，不会阻塞在
+终端输入上。
 """
 
 import io
@@ -243,7 +247,11 @@ class TestCommandCaptchaSolver(unittest.TestCase):
 
 
 class TestMakeSolver(unittest.TestCase):
-    """make_solver 的三种组合：都不给 / prompt / command（command 优先）。"""
+    """``make_solver`` 的离线组合。
+
+    覆盖都不给时返回 ``None``、prompt、command（command 优先），以及
+    directory 的透传和 prompt 自身已落盘时不再重复包一层保存。
+    """
 
     def test_none_returns_none(self):
         self.assertIsNone(make_solver())
@@ -324,7 +332,12 @@ if __name__ == "__main__":
 
 
 class TestAutoCaptchaSolver(unittest.TestCase):
-    """auto_captcha_solver：有 OCR 用 OCR，没有就退回人工输入。"""
+    """``auto_captcha_solver``：内置 matcher → 本机 OCR → 人工输入。
+
+    matcher 失败时若找到 tesseract 就用 OCR；没有 OCR 时按 ``prompt_fallback``
+    决定退回人工还是抛 :class:`CaptchaSolverError`。``make_solver(auto=True)``
+    走这条路径，而显式 command 优先于 auto。
+    """
 
     def test_falls_back_to_prompt_without_ocr(self):
         from gen4399._captcha import auto_captcha_solver
@@ -444,7 +457,7 @@ class TestZoom(unittest.TestCase):
 
 
 class TestMatcher(unittest.TestCase):
-    """内置识别器（60×30，移植 guiwow1337/4399-captcha）。"""
+    """内置识别器（60×30，算法移植自 guiwow1337/4399-captcha 的 matcher.c）。"""
 
     def test_templates_loaded(self):
         from gen4399._captcha_templates import INK_OFF, TEMPLATES

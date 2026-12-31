@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""每次运行尝试获取一个 4399 账号。
+"""每次运行准备并提交一个 4399 账号（调用即提交）。
 
 用法::
 
-    python scripts/make_account.py                    # dry-run（默认：不提交、不建号）
-    python scripts/make_account.py --yes              # 真实提交（需本人真实身份）
-    python scripts/make_account.py --yes --form-path web
-    python scripts/make_account.py --yes --profile-file ids.txt
-    python scripts/make_account.py --yes --index 2        # 用第 2 条有效身份
-    python scripts/make_account.py --yes --diagnose       # 保存脱敏后的注册响应，排查 unknown
+    python scripts/make_account.py                    # 直接真实提交（需本人真实身份）
+    python scripts/make_account.py --form-path web
+    python scripts/make_account.py --profile-file ids.txt
+    python scripts/make_account.py --index 2              # 用第 2 条有效身份
+    python scripts/make_account.py --diagnose             # 保存脱敏后的注册响应，排查 unknown
+
+``--form-path`` 可选 ``unified``（默认，AES 加密敏感字段）或 ``web``；
+``--verify-login`` 会在注册成功后用新账号再登录一次，失败只打印警告，不改变
+退出码。``--diagnose`` 会保存脱敏后的注册响应。
 
 身份文件默认为当前目录的 ``sfz.txt``，每行 ``姓名|身份证号[|QQ]``；本脚本每次
 只使用一条身份（默认第 1 条有效记录，可用 ``--index`` 选择）。默认会**跳过**
@@ -20,7 +23,8 @@
 （权限 0600，含明文密码，请妥善保管）。``unknown`` 表示服务端结果不确定，
 请先用用户名/密码登录 https://u.4399.com/ 确认，**不要立即重跑**。
 
-退出码：0 成功或 dry-run；1 被拒 / 需要验证码 / 结果未知；2 参数、网络或配置错误。
+退出码：0 成功；1 被拒 / 需要验证码 / 被限流 / 结果未知；2 参数、网络
+或配置错误（含身份文件读取失败、验证码 solver 构造失败、accounts.json 写入失败）。
 """
 
 from __future__ import annotations
@@ -58,20 +62,17 @@ from gen4399.submit import SubmitResult  # noqa: E402
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="make_account.py",
-        description="每次运行准备并（在 --yes 时）提交一个 4399 账号",
+        description="每次运行准备并提交一个 4399 账号（调用即提交）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例:\n"
-            "  python scripts/make_account.py                 # dry-run\n"
-            "  python scripts/make_account.py --yes           # 真实提交\n"
-            "  python scripts/make_account.py --yes --form-path web\n"
-            "  python scripts/make_account.py --yes --profile-file ids.txt\n"
+            "  python scripts/make_account.py                 # 直接真实提交\n"
+            "  python scripts/make_account.py --form-path web\n"
+            "  python scripts/make_account.py --profile-file ids.txt\n"
             "\n"
             "身份文件默认 ./sfz.txt（姓名|身份证号[|QQ]）；仅可使用本人真实身份。\n"
         ),
     )
-    p.add_argument("--yes", action="store_true",
-                   help="确认真实提交；不加时只做 dry-run（默认）")
     p.add_argument("--form-path", choices=["unified", "web"], default="unified",
                    help="注册路径，默认 unified（AES 加密 PII 更完整）")
     p.add_argument("--app-id", default="u4399", help="仅 unified 使用，默认 u4399")
@@ -138,7 +139,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _build_transport(args, *, timeout, policy):
-    """按参数构造 TransportOptions；没有代理/随机 UA 时返回 None。"""
+    """按命令行参数构造 ``TransportOptions``。
+
+    只有指定了代理 / 代理池 / 随机 UA 时才需要自定义 transport；否则
+    :func:`gen4399.transport.build_transport` 返回 ``None``，提交层走默认会话。
+    ``sticky`` 与 ``verify_proxy`` 也在此原样透传。
+    """
     from gen4399.transport import build_transport
 
     return build_transport(
@@ -160,7 +166,12 @@ def _load_profile(
     index: int = 1,
     strict: bool = False,
 ) -> RegistrationProfile:
-    """读取身份文件并取第 ``index`` 条有效身份（默认跳过无效行）。"""
+    """读取身份文件并取第 ``index`` 条有效身份（1-based）。
+
+    默认跳过无效行，并汇总被跳过的行号（最多展示 5 个）；``strict=True``
+    时由 :func:`gen4399.identity.load_profiles_auto` 直接抛错。没有有效身份
+    或 ``index`` 越界时抛 ``ValueError``。
+    """
     errors = "raise" if strict else "skip"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -206,12 +217,18 @@ def _redact_text(text: str, bundle) -> str:
 
 
 def _visible_text(body: str) -> str:
+    """去掉 script/style 与标签、反转义实体，并把空白压成单空格。"""
     body = re.sub(r"<(script|style)\b.*?</\1>", "", body, flags=re.I | re.S)
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", body))).strip()
 
 
 def _diagnose_response(response, bundle, output: str | None) -> None:
-    """打印并保存注册 POST 响应的脱敏诊断信息（只写 stderr / 0600 文件）。"""
+    """打印并保存注册 POST 响应的脱敏诊断信息。
+
+    先替换密码、身份证号、姓名，再脱掉 URL 的 query/fragment；可见文本按
+    关键词给出排查提示，并识别 4399 的风控/JS 验证页。诊断信息只写 stderr，
+    响应正文写到 ``output``（未指定时用带时间戳的文件名），权限 0600。
+    """
     body = _redact_text(response.body, bundle)
     text = _visible_text(body)
     parsed = urllib.parse.urlsplit(response.url)
@@ -270,15 +287,7 @@ def _diagnose_response(response, bundle, output: str | None) -> None:
 def _print_result(
     result: SubmitResult, bundle, *, show_credentials: bool, output_path: str
 ) -> None:
-    if result.kind == "dry_run":
-        print(f"DRY-RUN: 未提交（字段 {len(result.field_names)} 个，"
-              f"加密 {len(result.encrypted_fields)} 个）")
-        print(f"  用户名: {bundle.username}")
-        print(f"  密码:   {'*' * len(bundle.password)}（真实提交后会显示）")
-        print(f"  路径:   {result.path}  端点: {result.endpoint}")
-        print("  加 --yes 才会真正提交注册")
-        return
-
+    """打印一次提交的人读结果。"""
     print(f"结果: {result.kind}（ok={result.ok}）")
     print(f"  说明: {result.message}")
     if result.kind in ("success", "unknown"):
@@ -288,7 +297,7 @@ def _print_result(
         print(f"  保存到: {output_path}")
     if result.kind == "unknown":
         print("  警告：结果未知；请先登录 https://u.4399.com/ 确认，"
-              "不要立即重跑 --yes")
+              "不要立即重跑")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -318,15 +327,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
 
-    if not args.yes:
-        print("# DRY-RUN：未加 --yes，不会真正提交注册（加 --yes 才发送 POST）",
-              file=sys.stderr)
-    else:
-        print(
-            "# 警告：即将真实提交 4399 注册请求。请确认你使用的是本人真实身份，"
-            "并已阅读/遵守 4399 用户协议；禁止批量注册他人账号。",
-            file=sys.stderr,
-        )
+    print(
+        "# 警告：即将真实提交 4399 注册请求。请确认你使用的是本人真实身份，"
+        "并已阅读/遵守 4399 用户协议；禁止批量注册他人账号。",
+        file=sys.stderr,
+    )
 
     captured: dict = {}
 
@@ -353,7 +358,6 @@ def main(argv: list[str] | None = None) -> int:
             app_id=args.app_id,
             level=args.level,
             timeout=args.timeout,
-            dry_run=not args.yes,
             retry_policy=policy,
             on_response=_capture_response if args.diagnose else None,
             captcha=captcha,
@@ -382,13 +386,13 @@ def main(argv: list[str] | None = None) -> int:
         if "response" in captured:
             _diagnose_response(captured["response"], bundle, args.response_file)
         else:
-            print("# [诊断] dry-run 未发送注册 POST，没有响应可诊断", file=sys.stderr)
+            print("# [诊断] 没有捕获到注册 POST 响应", file=sys.stderr)
 
     if args.json:
         payload = {
             "result": result.to_dict(),
             "username": bundle.username,
-            "password": None if result.kind == "dry_run" else bundle.password,
+            "password": bundle.password,
             "login": None if login_check is None else login_check.to_dict(),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -412,8 +416,6 @@ def main(argv: list[str] | None = None) -> int:
         if not args.json:
             print(f"  已追加到: {args.output}（0600，含明文密码，请妥善保管）")
 
-    if result.kind == "dry_run":
-        return 0
     if result.kind == "success":
         return 0
     return 1

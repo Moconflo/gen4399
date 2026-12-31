@@ -1,4 +1,12 @@
-"""gen4399.submit 的单元测试：全部打桩，不联网、不创建真实账号。"""
+"""``gen4399.submit`` 的单元测试：全部打桩，不联网、不创建真实账号。
+
+用 ``FakeSession`` 替换 ``gen4399.submit._http.RemoteSession``，覆盖
+``SubmitResult`` 的布尔/脱敏/序列化、入参校验、unified 与 web 两条路径的
+表单字段/加密/结果判定（success、rejected、captcha、throttled、unknown）、
+成功后账号复核与响应回调、PII 脱敏、错误传播、辅助函数与代理脱敏，以及
+202 限流时的自动退避重试。``submit_registration`` 调用即提交（没有 dry-run
+模式），所有用例都让假会话的 POST 返回受控响应，不联网、不建号。
+"""
 
 import json
 import unittest
@@ -181,44 +189,44 @@ class TestValidation(SubmitTestBase):
             qq=None,
         )
         with self.assertRaises(SubmitError):
-            submit_registration(bundle, dry_run=True)
+            submit_registration(bundle)
 
     def test_bad_app_id(self):
         with self.assertRaises(ValueError):
-            submit_registration(self.bundle, app_id="", dry_run=True)
+            submit_registration(self.bundle, app_id="")
 
     def test_bad_level(self):
         with self.assertRaises(ValueError):
-            submit_registration(self.bundle, level=-1, dry_run=True)
+            submit_registration(self.bundle, level=-1)
         with self.assertRaises(ValueError):
             submit_registration(
-                self.bundle, level=True, dry_run=True  # type: ignore[arg-type]
+                self.bundle, level=True  # type: ignore[arg-type]
             )
 
     def test_bad_timeout(self):
         with self.assertRaises(ValueError):
-            submit_registration(self.bundle, timeout=0, dry_run=True)
+            submit_registration(self.bundle, timeout=0)
         with self.assertRaises(TypeError):
             submit_registration(
-                self.bundle, timeout="x", dry_run=True  # type: ignore[arg-type]
+                self.bundle, timeout="x"  # type: ignore[arg-type]
             )
 
 
-class TestDryRun(SubmitTestBase):
-    def test_no_post(self):
-        result = submit_registration(
-            self.bundle, dry_run=True, timeout=7.5
-        )
-        self.assertEqual(result.kind, "dry_run")
-        self.assertFalse(result.ok)
-        self.assertTrue(result.dry_run)
+class TestImmediateSubmit(SubmitTestBase):
+    """调用即提交：默认调用会真的发出注册 POST，不再有预演模式。"""
+
+    def test_call_posts_and_reports(self):
+        result = submit_registration(self.bundle, timeout=7.5)
+        self.assertEqual(result.kind, "success")
+        self.assertTrue(result.ok)
         self.assertEqual(result.endpoint, ENDPOINT)
         self.assertTrue(
             self.session.get_calls[0].startswith(
                 "https://ptlogin.4399.com/ptlogin/regFrame.do?"
             )
         )
-        self.assertEqual(self.session.post_calls, [])
+        self.assertEqual(len(self.session.post_calls), 1)
+        self.assertEqual(self.session.post_calls[0][0], ENDPOINT)
         self.assertEqual(result.encrypted_fields,
                          ("password", "passwordveri", "realname", "idcard"))
         self.assertIn("username", result.field_names)
@@ -226,9 +234,7 @@ class TestDryRun(SubmitTestBase):
 
     def test_session_options(self):
         policy = RetryPolicy(attempts=2)
-        submit_registration(
-            self.bundle, dry_run=True, timeout=4.2, retry_policy=policy
-        )
+        submit_registration(self.bundle, timeout=4.2, retry_policy=policy)
         self.assertEqual(self.session.timeout, 4.2)
         self.assertIs(self.session.policy, policy)
 
@@ -274,9 +280,9 @@ class TestPayloadBuilding(SubmitTestBase):
         self.assertEqual(decrypt_aes(data["idcard"]), PROFILE.idcard)
 
     def test_send_realname_switch_off(self):
-        """把 UNIFIED_SEND_REALNAME 关掉就只发用户名/密码（默认是开）。"""
+        """把 ``UNIFIED_SEND_REALNAME`` 关掉就不再发 realname/idcard（默认是开）。"""
         with mock.patch("gen4399.submit.UNIFIED_SEND_REALNAME", False):
-            result = submit_registration(self.bundle, dry_run=True)
+            result = submit_registration(self.bundle)
         self.assertNotIn("realname", result.field_names)
         self.assertNotIn("idcard", result.field_names)
         self.assertEqual(result.encrypted_fields, ("password", "passwordveri"))
@@ -306,7 +312,7 @@ class TestPayloadBuilding(SubmitTestBase):
                 '<input type="hidden" name="sec" value="1"/>', ""
             )
         )
-        result = submit_registration(self.bundle, dry_run=True)
+        result = submit_registration(self.bundle)
         self.assertEqual(result.encrypted_fields,
                          ("password", "passwordveri", "realname", "idcard"))
 
@@ -545,9 +551,11 @@ class TestWebSubmit(SubmitTestBase):
             'cb_2({"state":true,"validateState":"2"})'
         )
 
-    def test_dry_run(self):
-        result = submit_registration(self.web_bundle, dry_run=True)
-        self.assertEqual(result.kind, "dry_run")
+    def test_call_submits(self):
+        """web 路径同样调用即提交：直接 POST 并返回受控成功结果。"""
+        result = submit_registration(self.web_bundle)
+        self.assertEqual(result.kind, "success")
+        self.assertTrue(result.ok)
         self.assertEqual(result.path, "web")
         self.assertEqual(result.endpoint, WEB_REG_API)
         self.assertEqual(result.app_id, "")
@@ -559,7 +567,8 @@ class TestWebSubmit(SubmitTestBase):
         ))
         self.assertIn("user=" + self.web_bundle.username,
                       self.session.get_calls[0])
-        self.assertEqual(self.session.post_calls, [])
+        self.assertEqual(len(self.session.post_calls), 1)
+        self.assertTrue(self.session.post_calls[0][0].startswith(WEB_REG_API))
         self.assertNotIn(self.web_bundle.password,
                          json.dumps(result.to_dict()))
 
@@ -629,12 +638,12 @@ class TestWebSubmit(SubmitTestBase):
     def test_check_user_missing_data(self):
         FakeSession.get_response = response('cb({"state":false})')
         with self.assertRaises(Exception):
-            submit_registration(self.web_bundle, dry_run=True)
+            submit_registration(self.web_bundle)
 
     def test_check_user_bad_jsonp(self):
         FakeSession.get_response = response("<html>challenge</html>")
         with self.assertRaises(Exception):
-            submit_registration(self.web_bundle, dry_run=True)
+            submit_registration(self.web_bundle)
 
     def test_message_redacts_pii(self):
         FakeSession.post_response = response(
@@ -659,11 +668,6 @@ class TestResponseHook(SubmitTestBase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].status, 200)
         self.assertIn("isAutoRegSuccess", seen[0].body)
-
-    def test_dry_run_does_not_call_hook(self):
-        seen = []
-        submit_registration(self.bundle, dry_run=True, on_response=seen.append)
-        self.assertEqual(seen, [])
 
     def test_web_hook_receives_response(self):
         web = prepare_registration(PROFILE, path="web", verify_username=False)

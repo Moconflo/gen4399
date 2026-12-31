@@ -1,6 +1,9 @@
-"""调用 4399 官方接口（兼容 1.x 的 ``gen4399.remote`` 导入路径）。
+"""调用 4399 官方接口的公开入口（保留 ``gen4399.remote`` 导入路径）。
 
-传输细节在 :mod:`gen4399.remote._http`，业务组合在 :mod:`gen4399.remote._api`。
+传输与响应解析在 :mod:`gen4399.remote._http`，取号 / 查重 / 账号生成在
+:mod:`gen4399.remote._api`；这里把两边的公共名字重新导出，方便
+``from gen4399.remote import ...``。``__all__`` 列出的名字是公开 API；
+``_http_get`` 等以 ``_`` 开头的名字只作兼容导出，不属于稳定接口。
 """
 
 from __future__ import annotations

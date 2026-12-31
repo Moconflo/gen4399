@@ -1,4 +1,10 @@
-"""代理池 / 随机 UA / TransportOptions 的测试（全部离线）。"""
+"""代理池 / 随机 UA / ``TransportOptions`` 的测试（全部离线）。
+
+覆盖代理地址归一化与拒绝规则、round-robin/random 取用与代理文件加载、
+随机 UA 的形状/多样性/可复现、TransportOptions 的默认值/代理与池互斥/超时
+校验、提交与查重都复用同一个 transport、sticky 代理与线程安全，以及
+``verify_proxy`` 的健康检查（坏代理跳过、全坏报错、默认不探测直连）。
+"""
 
 import random
 import unittest
@@ -149,7 +155,7 @@ class TestSubmitUsesTransport(unittest.TestCase):
         with mock.patch.object(
             TransportOptions, "new_session", return_value=session
         ) as factory:
-            result = submit_registration(bundle, dry_run=False, transport=opts)
+            result = submit_registration(bundle, transport=opts)
         factory.assert_called_once()
         self.assertEqual(result.path, "web")
 
@@ -161,7 +167,7 @@ class TestSubmitUsesTransport(unittest.TestCase):
         profile = RegistrationProfile("张三", "460206194611192084")
         bundle = prepare_registration(profile, path="web", verify_username=False)
         with self.assertRaises(TypeError):
-            submit_registration(bundle, dry_run=True, transport="http://1.1.1.1:80")
+            submit_registration(bundle, transport="http://1.1.1.1:80")
 
 
 class TestTransportThreading(unittest.TestCase):

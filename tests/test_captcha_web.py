@@ -1,4 +1,10 @@
-"""web 验证码自学习识别器（gen4399.captcha_web）的离线测试。"""
+"""web 注册路径 150×45 验证码自学习识别器（``gen4399.captcha_web``）的离线测试。
+
+覆盖字形点集的打包/解包（含旧版 list 兼容）、字库的增删匹配/抽样上限/
+落盘加载/种子字库、学习型 solver 的高置信答案与低边际回退、人工反馈学习、
+无提示时的兜底、合成 PPM 的解码/切字/强制 4 段、缺少 ImageMagick 时返回空，
+以及 benchmark 的样本计数与缺失 labels 的报错。全部不联网。
+"""
 
 import json
 import tempfile
@@ -73,6 +79,23 @@ class TestBank(unittest.TestCase):
         self.assertTrue(seed.exists())
         data = json.loads(seed.read_text())
         self.assertGreaterEqual(len(data), 20)
+
+    def test_missing_default_bank_keeps_user_path_and_saves_there(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user_path = Path(tmp) / "bank.json"
+            seed = captcha_web.seed_bank_path()
+            seed_before = seed.read_bytes()
+            with mock.patch.object(
+                captcha_web, "default_bank_path", return_value=user_path
+            ):
+                bank = WebCaptchaBank()
+                self.assertEqual(bank.path, user_path)
+                self.assertGreater(len(bank), 0)
+                bank.add("Z", _glyph(42))
+                bank.save()
+            self.assertTrue(user_path.exists())
+            self.assertIn("Z", json.loads(user_path.read_text()))
+            self.assertEqual(seed.read_bytes(), seed_before)
 
 
 class TestLearningSolver(unittest.TestCase):

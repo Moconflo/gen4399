@@ -1,8 +1,20 @@
 """4399 60×30 验证码模板（vendored）。
 
 数据来自 https://github.com/guiwow1337/4399-captcha 的 templates.h（MIT License，
-Copyright (c) 2026 _zrs），由 glyphs.png 里的 25 个手扣字形生成。
+Copyright (c) 2026 _zrs），由 glyphs.png 里的 25 个手扣字形生成，字符集为
+``2 3 4 6 7 A C D E F G H J K M N P Q R T U V W X Y``。
 本文件只是把 C 数组转成 Python 字面量，未改数值。
+
+包含两块数据：
+
+* :data:`INK_OFF` —— 所有模板的墨像素偏移平铺在一起（两两一组 ``(dy, dx)``，
+  相对各自模板左上角），共 1970 个墨像素（3940 个整数）；
+* :data:`TEMPLATES` —— 25 个模板，字段为
+  ``(ch, th, tw, nink, need, ink_off, clo, chi)``：字符、模板高/宽（matcher
+  不使用）、墨像素数、判定所需的最少界内墨量、在 :data:`INK_OFF` 里的起始下标、
+  4 个槽位各自允许的水平锚点下界与上界（``clo``/``chi``）。
+
+本模块只提供数据，匹配逻辑在 :mod:`gen4399._captcha_matcher`。
 """
 
 from __future__ import annotations
@@ -208,7 +220,8 @@ INK_OFF: tuple[int, ...] = (
     14, 4, 14, 5, 14, 6, 14, 7, 15, 3, 15, 7, 16, 4, 16, 5, 16, 6, 16, 7,
 )
 
-#: (ch, th, tw, nink, need, ink_off, clo, chi)
+#: ``(ch, th, tw, nink, need, ink_off, clo, chi)``；``clo``/``chi`` 是 4 个槽位
+#: 各自的水平锚点下界/上界（对应 :mod:`gen4399._captcha_matcher` 里的 4 个槽位）
 TEMPLATES: tuple[tuple, ...] = (
     (('2', 16, 12, 62, 38, 0, (14, 26, 37, 49), (26, 38, 49, 61))),
     (('3', 17, 10, 61, 37, 124, (15, 26, 38, 50), (27, 38, 50, 62))),

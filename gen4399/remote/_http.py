@@ -1,7 +1,8 @@
 """远程传输层：HTTP GET / POST 会话、错误类型、重试策略、响应解析。
 
-本模块不包含业务语义（取号/查重/提交），由 :mod:`gen4399.remote._api` 与
-:mod:`gen4399.submit` 组合使用。
+本模块不包含取号/查重/提交等业务流程，只负责「怎么发请求」和「怎么解析
+响应」；业务组合在 :mod:`gen4399.remote._api` 与 :mod:`gen4399.submit`。
+GET 会按 :class:`RetryPolicy` 重试；POST 永远只尝试一次，避免重复提交。
 """
 
 from __future__ import annotations
@@ -85,10 +86,14 @@ class RetryPolicy:
 
     Attributes:
         attempts: 总尝试次数（含首次），必须 >= 1。
-        base_delay: 第一次失败后的等待基数（秒），之后指数递增。
-        max_delay: 单次等待上限（秒）。
+        base_delay: 第一次失败后的等待基数（秒），之后按 2 的幂次递增，
+            实际等待再加 0~25% 随机抖动。
+        max_delay: 单次等待的基准上限（秒）；指数退避先按它截断再加抖动，
+            所以最终等待最多约为它的 1.25 倍。``Retry-After`` 会被它截断。
         total_deadline: 整次调用的总时间预算（秒），``None`` 表示不限制。
-        respect_retry_after: 是否优先采用服务端 ``Retry-After`` 头。
+            预算不够时等待会被截短，用完就停止重试。
+        respect_retry_after: 是否优先采用服务端 ``Retry-After`` 头（采用时
+            不再加抖动）。
     """
 
     attempts: int = 3
@@ -108,20 +113,26 @@ class RetryPolicy:
             raise ValueError("total_deadline 必须 > 0 或为 None")
 
     def delay_for(self, failed_attempt: int, retry_after: float | None = None) -> float:
-        """返回第 ``failed_attempt`` 次失败后的等待时间（含 ±25% 抖动）。"""
+        """返回第 ``failed_attempt`` 次失败后的等待时间。
+
+        有 ``retry_after`` 且 ``respect_retry_after=True`` 时直接采用它
+        （负数归零，并受 ``max_delay`` 限制，不加抖动）；否则按
+        ``base_delay * 2 ** (failed_attempt - 1)``（先受 ``max_delay`` 限制）
+        乘以 1~1.25 的随机系数。
+        """
         if retry_after is not None and self.respect_retry_after:
             return min(max(retry_after, 0.0), self.max_delay)
         delay = min(self.base_delay * (2 ** (failed_attempt - 1)), self.max_delay)
         return delay * (1 + random.uniform(0, 0.25))
 
 
-#: 通用默认策略（单次请求，含有限重试）
+#: 通用默认策略：最多尝试 3 次（含首次），基础间隔 0.5 秒、上限 10 秒
 DEFAULT_RETRY_POLICY = RetryPolicy()
 
-#: 取分配账号时，单次 HTTP 请求内部的重试策略
+#: 取号与 :class:`RemoteSession` 的默认 GET 策略（最多尝试 2 次）
 DEFAULT_FETCH_RETRY_POLICY = RetryPolicy(attempts=2, base_delay=0.5, max_delay=2.0)
 
-#: 查重时单次 HTTP 请求内部的重试策略
+#: 查重（``check_username``）的默认 GET 策略（最多尝试 2 次）
 DEFAULT_CHECK_RETRY_POLICY = RetryPolicy(attempts=2, base_delay=0.5, max_delay=2.0)
 
 # 匹配 <input ... id="j-username" ...> 整个标签：不依赖属性顺序、单双引号皆可
@@ -217,17 +228,25 @@ def _http_get(
 ) -> str:
     """带重试策略的最小 HTTP GET 封装（内部函数，便于测试时打桩）。
 
+    请求入口的优先级是 ``_session`` > ``transport`` > 本函数自建请求：传入
+    前两者时直接委托给会话，``timeout`` / ``policy`` 不再生效。
+
     Args:
         url: 请求地址。
-        timeout: 单次请求超时（秒）。
-        retries: 旧参数；未提供 ``policy`` 时用它构造单次策略。
-        policy: 显式重试策略；超时 / 网络错误 / 5xx / 429 会重试，
-            其它 4xx 直接抛出，``Retry-After`` 优先。
+        timeout: 本函数自建请求时的单次超时（秒）。
+        retries: 兼容旧参数；未提供 ``policy`` 时用它构造
+            ``RetryPolicy(attempts=retries)``。无论是否被使用都会校验 >= 1。
+        policy: 显式重试策略。超时 / 网络错误 / 5xx / 429 会重试；其它 4xx
+            直接抛出。是否优先采用 ``Retry-After`` 由策略决定。
+        transport: :class:`~gen4399.transport.TransportOptions`；有值时用
+            ``transport.new_session().get(url)`` 发请求。
+        _session: 复用调用方的 :class:`RemoteSession`（优先级最高）。
 
     Returns:
         响应体文本。
 
     Raises:
+        ValueError: ``retries < 1``。
         RemoteTimeoutError / RemoteHTTPError / RemoteError: 请求失败。
     """
     if retries < 1:
@@ -273,7 +292,12 @@ def _http_get(
 
 
 def _http_get_once(url: str, timeout: float) -> str:
-    """执行一次 HTTP GET 并把底层异常统一成 :class:`RemoteError` 子类。"""
+    """执行一次 HTTP GET 并把底层异常统一成 :class:`RemoteError` 子类。
+
+    使用模块级的 :data:`DEFAULT_USER_AGENT` / :data:`DEFAULT_REFERER`，响应体
+    最多读取 :data:`MAX_BODY_BYTES` 字节，按 UTF-8 解码（非法字节替换成
+    ``U+FFFD``）。该函数自身不重试。
+    """
     req = urllib.request.Request(
         url,
         headers={
@@ -323,7 +347,7 @@ def _parse_suggested_username(html: str) -> str:
         html: 注册面板页面的 HTML。
 
     Returns:
-        用户名；标签存在但 ``value`` 为空时返回 ``""``。
+        用户名；标签存在但没有 ``value`` 属性或值为空时返回 ``""``。
 
     Raises:
         RemoteParseError: 响应里找不到 ``j-username`` 输入框（接口结构可能变了）。
@@ -344,10 +368,9 @@ def _parse_suggested_username(html: str) -> str:
 # POST 提交支持：响应模型、注册表单解析、带 Cookie 的会话
 # ---------------------------------------------------------------------------
 
-#: POST 表单的 Content-Type（4399 服务端要求 UTF-8 形式）
-#: 表单 POST 的 Content-Type。**必须与浏览器完全一致**（不带 charset）：
-#: 实测 2026-11-08，多带 ``; charset=UTF-8`` 时 4399 会返回
-#: ``202`` + 「请稍后再试~」（看着像限流，其实是请求头不合浏览器）。
+#: 表单 POST 的 Content-Type。表单体统一按 UTF-8 编码，但请求头刻意不带
+#: ``charset``（与浏览器一致）：实测多带 ``; charset=UTF-8`` 时 4399 会返回
+#: ``202`` +「请稍后再试~」，看着像限流，其实是请求头与浏览器不一致。
 _FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
 
 #: 解析相对 action 时使用的基准地址
@@ -407,11 +430,14 @@ class RegFormSnapshot:
     Attributes:
         action: 表单提交地址（绝对 URL）。
         method: 表单方法（小写；缺省时为 ``"get"``）。
-        hidden: 全部 ``type=hidden`` 的 ``name -> value``（已做 HTML 反转义）。
-        input_names: 非 hidden 输入框的 ``name``（按出现顺序）。
+        hidden: 全部 ``type=hidden`` 且有 ``name`` 的输入框的
+            ``name -> value``（已做 HTML 反转义）。
+        input_names: 非 hidden 且有 ``name`` 的输入框的 ``name``（按出现顺序）。
         sec: 隐藏域 ``sec`` 的值（去掉首尾空白）；缺失时为 ``""``。
-        suggested_username: ``id="j-username"`` 输入框的预填值；缺失时为 ``""``。
-        has_captcha: 是否存在 ``id="inputCaptcha"`` 的元素。
+        suggested_username: ``id="j-username"`` 输入框的预填值（去掉首尾空白）；
+            缺失时为 ``""``。
+        has_captcha: 表单体内是否出现 ``id="inputCaptcha"`` 标记（按文本匹配，
+            不限定标签类型）。
     """
 
     action: str
@@ -449,7 +475,9 @@ def parse_registration_form(html: str) -> RegFormSnapshot:
 
     只解析第一个 ``<form>``，并容忍属性顺序、单双引号、跨行与 HTML 实体。
     ``action`` 为相对路径时按 ``https://ptlogin.4399.com`` 转为绝对 URL；
-    ``action`` 缺失或为空时回落到 :data:`REGISTER_URL`。
+    ``action`` 缺失或为空时回落到 :data:`REGISTER_URL`。``method`` 统一转小写，
+    缺省为 ``"get"``。验证码标记按表单体内是否出现 ``id="inputCaptcha"`` 判断。
+    找不到 ``</form>`` 时，表单体取到页面末尾。
 
     Args:
         html: ``GET regFrame.do`` 返回的页面 HTML。
@@ -559,6 +587,18 @@ class RemoteSession:
         user_agent: str | None = None,
         proxy: str | None = None,
     ) -> None:
+        """构造带 CookieJar 的会话。
+
+        Args:
+            timeout: 单次请求超时（秒）。
+            policy: GET 重试策略；``None`` 时用
+                :data:`DEFAULT_FETCH_RETRY_POLICY`。POST 不使用它。
+            referer: 请求头 ``Referer``。
+            user_agent: 请求头 ``User-Agent``；``None`` 时用
+                :data:`DEFAULT_USER_AGENT`。
+            proxy: HTTP(S) 代理 URL；``None`` 表示直连。给出时会同时用于
+                http 与 https 请求。
+        """
         self.timeout = timeout
         self.policy = (
             DEFAULT_FETCH_RETRY_POLICY if policy is None else policy
@@ -568,7 +608,8 @@ class RemoteSession:
         self.user_agent = user_agent or DEFAULT_USER_AGENT
         #: HTTP(S) 代理，形如 ``http://host:port``；``None`` 表示直连
         self.proxy = proxy
-        #: 额外请求头（默认空；提交注册时按浏览器补 Origin / Sec-Fetch-*）。
+        #: 额外请求头（默认空）；unified 提交路径会在这里补浏览器同款的
+        #: Origin / Sec-Fetch-* 等字段。
         self.extra_headers: dict[str, str] = {}
         self._cookiejar = http.cookiejar.CookieJar()
         handlers: list[urllib.request.BaseHandler] = []
@@ -595,9 +636,12 @@ class RemoteSession:
     def post(self, url: str, data: Mapping[str, str]) -> HttpResponse:
         """HTTP POST 表单；**只尝试一次**，任何失败直接抛出。
 
+        表单按 UTF-8 编码成 ``application/x-www-form-urlencoded``，请求头不带
+        ``charset``；不使用会话的 GET 重试策略。
+
         Args:
             url: 提交地址（通常是 ``<form action>``）。
-            data: 表单字段（``str -> str``）。
+            data: 表单字段（``Mapping``，键和值都会用 ``str()`` 转成字符串）。
 
         Raises:
             TypeError: ``data`` 不是 Mapping。
@@ -635,7 +679,7 @@ class RemoteSession:
         data: bytes | None = None,
         content_type: str | None = None,
     ) -> HttpResponse:
-        """执行一次请求，并把底层异常统一成 :class:`RemoteError` 子类。"""
+        """执行一次请求（不重试），并把底层异常统一成 :class:`RemoteError` 子类。"""
         request = urllib.request.Request(
             url,
             data=data,

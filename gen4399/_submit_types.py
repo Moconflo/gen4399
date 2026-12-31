@@ -1,7 +1,8 @@
 """提交结果类型与文本工具（``gen4399.submit`` 的内部拆分）。
 
-只放不依赖提交流程状态的东西：``SubmitResult`` / ``SubmitError``、结果工厂、
-以及脱敏与 HTML 文本提取的小工具。
+只放不依赖提交流程状态的东西：``SubmitResult`` / ``SubmitError``、结果工厂
+（``_final_result``）、以及脱敏与 HTML 文本提取的小工具
+（``_redact_text`` / ``_extract_error_message`` / ``_page_excerpt`` 等）。
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ __all__ = [
     "SubmitKind",
     "SubmitError",
     "SubmitResult",
-    "_dry_run_result",
     "_final_result",
     "_safe_url",
     "_visible_text",
@@ -33,7 +33,7 @@ __all__ = [
 
 #: ``SubmitResult.kind`` 的合法取值
 SubmitKind = Literal[
-    "success", "rejected", "captcha", "throttled", "unknown", "dry_run"
+    "success", "rejected", "captcha", "throttled", "unknown"
 ]
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -55,24 +55,28 @@ class SubmitResult:
     """一次注册提交的结果。
 
     Attributes:
-        ok: 是否（可判定为）注册成功。
-        kind: 结构化结果：``success`` / ``rejected`` / ``captcha`` /
-            ``unknown`` / ``dry_run``。
-        message: 人读说明；rejected 时是服务端返回的错误文案。
+        ok: 是否（可判定为）注册成功；``bool(result)`` 也等于它。
+        kind: 结构化结果，取值见 :data:`SubmitKind`：``success`` / ``rejected``
+            / ``captcha`` / ``throttled`` / ``unknown``。
+        message: 人读说明；rejected 时是服务端返回的错误文案。经
+            :func:`_final_result` 构造时会先做 PII 脱敏。
         username: 提交的用户名（不含密码/身份证）。
         path: 注册路径（``web`` / ``unified``）。
         app_id: 提交用的 appId（web 路径不适用，返回空串）。
-        endpoint: 实际提交的 POST 端点（dry-run 时也会给出）。
-        http_status: POST 的 HTTP 状态码；dry-run 时为 None。
+        endpoint: 实际提交的 POST 端点。
+        http_status: POST 的 HTTP 状态码。
         final_url: 跟随重定向后的最终地址（已去掉 query/fragment，避免 PII）。
-        encrypted_fields: 实际加密的字段名。
+        encrypted_fields: 实际加密的字段名（unified 是 AES 字段，web 是 DES 字段）。
         login_cookies: 提交后出现的登录 Cookie **名字**（不含值）。
         field_names: 提交的字段名（不含值）。
-        dry_run: 是否只是 dry-run（未发送 POST）。
+        captcha_attempts: 实际用掉的验证码轮数（0 表示没走验证码流程）。
+        verified: 账号复核结果：``True`` 已确认、``False`` 未确认、``None`` 未复核
+            或无法判断。
+        proxy: 本次使用的代理（已打码），没有代理时为 None。
         elapsed: 整个调用的耗时（秒）。
 
     Note:
-        ``repr()`` / :meth:`to_dict` 不含密码、身份证、Cookie 值，
+        ``repr()`` / :meth:`to_dict` 不含密码、身份证、Cookie 值、表单字段值，
         可安全写入日志。
     """
 
@@ -88,7 +92,6 @@ class SubmitResult:
     encrypted_fields: tuple[str, ...] = ()
     login_cookies: tuple[str, ...] = ()
     field_names: tuple[str, ...] = ()
-    dry_run: bool = False
     captcha_attempts: int = 0
     verified: bool | None = None
     proxy: str | None = None
@@ -102,13 +105,16 @@ class SubmitResult:
             f"SubmitResult(kind={self.kind!r}, ok={self.ok!r}, "
             f"username={self.username!r}, path={self.path!r}, "
             f"app_id={self.app_id!r}, http_status={self.http_status!r}, "
-            f"dry_run={self.dry_run!r}, "
             f"captcha_attempts={self.captcha_attempts!r}, "
             f"verified={self.verified!r}, proxy={self.proxy!r})"
         )
 
     def to_dict(self) -> dict[str, object]:
-        """转成可 JSON 序列化的字典（已脱敏）。"""
+        """转成可 JSON 序列化的字典（已脱敏）。
+
+        元组字段会转成 list，``elapsed`` 保留 3 位小数；不含任何密码、
+        身份证、Cookie 值或字段值。
+        """
         return {
             "ok": self.ok,
             "kind": self.kind,
@@ -122,38 +128,11 @@ class SubmitResult:
             "encrypted_fields": list(self.encrypted_fields),
             "login_cookies": list(self.login_cookies),
             "field_names": list(self.field_names),
-            "dry_run": self.dry_run,
             "captcha_attempts": self.captcha_attempts,
             "verified": self.verified,
             "proxy": self.proxy,
             "elapsed": round(self.elapsed, 3),
         }
-
-
-def _dry_run_result(
-    bundle: RegistrationBundle,
-    *,
-    app_id: str,
-    endpoint: str,
-    encrypted: tuple[str, ...],
-    field_names: tuple[str, ...],
-    started: float,
-    message: str,
-) -> SubmitResult:
-    """构造 dry-run 结果（未发注册 POST）。"""
-    return SubmitResult(
-        ok=False,
-        kind="dry_run",
-        message=message,
-        username=bundle.username,
-        path=bundle.path,
-        app_id=app_id,
-        endpoint=endpoint,
-        encrypted_fields=encrypted,
-        field_names=field_names,
-        dry_run=True,
-        elapsed=time.monotonic() - started,
-    )
 
 
 def _final_result(
@@ -173,7 +152,12 @@ def _final_result(
     started: float,
     proxy: str | None = None,
 ) -> SubmitResult:
-    """两条路径共用的终态结果构造（统一脱敏与字段映射）。"""
+    """两条路径共用的终态结果构造（统一脱敏与字段映射）。
+
+    ``message`` 会先经 :func:`_redact_text` 去掉密码/身份证/姓名；``final_url``
+    经 :func:`_safe_url` 去掉 query/fragment；``elapsed`` 取
+    ``time.monotonic() - started``。
+    """
     return SubmitResult(
         ok=ok,
         kind=kind,
@@ -195,7 +179,11 @@ def _final_result(
 
 
 def mask_proxy(proxy: str | None) -> str | None:
-    """把代理 URL 里的账号密码打码（``http://user:pass@h:p`` → ``http://***@h:p``）。"""
+    """把代理 URL 里的账号密码打码（``http://user:pass@h:p`` → ``http://***@h:p``）。
+
+    传入空值或非字符串时返回 ``None``；没有账号密码的代理原样返回；有账号
+    密码时只保留 scheme、host、port（路径/query 一并丢掉）。
+    """
     if not proxy or not isinstance(proxy, str):
         return None
     parts = urllib.parse.urlsplit(proxy)
@@ -226,7 +214,10 @@ def _visible_text(fragment: str) -> str:
 
 
 def _extract_error_message(body: str) -> str:
-    """取 ``<div id="Msg">`` 里的错误文案；没有则返回空串。"""
+    """取 ``<div id="Msg">`` 里的错误文案；没有则返回空串。
+
+    文案先压成一行纯文本，最多保留 300 个字符。
+    """
     match = _MSG_RE.search(body)
     if match is None:
         return ""
@@ -234,7 +225,10 @@ def _extract_error_message(body: str) -> str:
 
 
 def _page_excerpt(body: str, limit: int = 120) -> str:
-    """取页面可见文本摘要（用于 unknown 结果），不包含脚本内容。"""
+    """取页面可见文本摘要（用于 unknown 结果），不包含 ``script`` / ``style`` 内容。
+
+    去掉标签与脚本后压成一行；超过 ``limit`` 个字符就截断并加 ``…``。
+    """
     text = _visible_text(_SCRIPT_RE.sub("", body))
     if len(text) > limit:
         return text[:limit] + "…"
@@ -244,7 +238,9 @@ def _page_excerpt(body: str, limit: int = 120) -> str:
 def _redact_text(text: str, bundle: RegistrationBundle) -> str:
     """把文本里可能回显的密码/身份证/姓名替换成 ``***``（PII 兜底）。
 
-    在**截断之前**对完整响应体做替换，避免「恰好被截断」时只残留身份证前缀。
+    依次替换 ``bundle.password`` / ``bundle.idcard`` / ``bundle.realname``（空值
+    跳过）。调用方应在**截断之前**对完整响应体做替换，避免「恰好被截断」时
+    只残留身份证前缀（本函数自己不做截断）。
     """
     for secret in (bundle.password, bundle.idcard, bundle.realname):
         if secret:

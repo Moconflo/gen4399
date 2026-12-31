@@ -5,9 +5,10 @@
     encode_4399(pwd, encryptCode)
 
 其中 ``encryptCode`` 由 ``GET /user/?_c=login&_a=checkUser&user=...`` 下发；
-算法是标准 DES（key 不超过 8 字符时）或 3DES-EDE（key 超过 8 字符时）的
-ECB 加密，明文先做 ``encodeURIComponent``、再用 NUL 补齐到 8 字节倍数，
-最后输出 ``"0x" + 小写 hex``。
+算法是标准 DES（key 为 1~8 个 ASCII 字符，NUL 补齐到 8 字节）或 3DES-EDE
+（key 超过 8 个字符，取前 24 字节、不足补 NUL）的 ECB 加密。明文先做
+``encodeURIComponent``、再用 NUL 补齐到 8 字节倍数，最后输出 ``"0x" + 小写 hex``
+（空字符串直接返回 ``"0x"``）。
 
 本模块只做「与网页 JS 互操作」这一件事。DES 早已不是安全算法，
 口令/数据也不适合用它保护；这里仅用于构造符合 4399 协议的表单字段。
@@ -207,7 +208,11 @@ def _ecb_encrypt(data: bytes, key: bytes) -> bytes:
 
 
 def _prepare_key(key: str) -> bytes:
-    """把 JS 里的口令字符串转成 DES/3DES key 字节（NUL 补齐）。"""
+    """把 JS 里的口令字符串转成 DES/3DES key 字节。
+
+    ``key`` 须为非空 ASCII 字符串：8 个字符及以内补齐到 8 字节（DES），
+    超过 8 个字符时取前 24 字节、不足补 NUL（3DES-EDE）。
+    """
     if not isinstance(key, str):
         raise TypeError(f"key 必须是 str，收到 {type(key).__name__}")
     if not key:
@@ -229,7 +234,8 @@ def encode_4399(value: str, key: str) -> str:
         key: ``checkUser`` 接口下发的 ``encryptCode``（如 ``"5c43e3"``）。
 
     Returns:
-        ``"0x" + 小写 hex`` 的 DES/3DES-ECB 密文。
+        ``"0x" + 小写 hex`` 的 DES/3DES-ECB 密文；``value`` 为空字符串时
+        不做加密，直接返回 ``"0x"``。
 
     Raises:
         TypeError: ``value`` / ``key`` 不是 str。

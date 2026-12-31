@@ -1,4 +1,12 @@
-"""CLI：batch 与 captcha 子命令。"""
+"""CLI 的 ``batch`` 与 ``captcha`` 子命令测试。
+
+``batch`` 打桩 ``run_batch`` 与身份加载，覆盖调用即提交的成功/失败退出码、
+``--json`` 输出、``-c`` 对身份数量的截断、``--output-file`` 与 ``--offline``
+转发，以及 ``--output`` 写 ``batch.json``；没有 ``--yes`` / ``--dry-run``
+开关，因此命令里不再传这些参数。``captcha`` 覆盖 ``solve``、``label`` 写入
+字库、``label`` 目录缺失退出 2、``fetch`` 保存图片、抓不到图片时退出 1，
+以及 ``fetch`` 把超时/重试参数传给 ``RemoteSession``。
+"""
 
 import contextlib
 import io
@@ -27,16 +35,19 @@ class TestBatchCommand(unittest.TestCase):
             items=[BatchItem(1, "user1", "success" if ok else "rejected", ok, "msg")]
         )
 
-    def test_dry_run_exit_0(self):
-        with mock.patch("gen4399.batch.run_batch", return_value=BatchSummary(items=[BatchItem(1, "u", "dry_run", False, "dry")])), \
+    def test_submits_immediately_without_yes(self):
+        with mock.patch("gen4399.batch.run_batch",
+                        return_value=self._summary()) as runner, \
              mock.patch("gen4399.cli._load_identity_profiles",
                         return_value=[mock.Mock(idcard=ID_A)]):
-            code, out, _ = run([
+            code, _, err = run([
                 "batch", "--offline", "--realname", "张三", "--idcard", ID_A,
                 "--interval", "0",
             ])
         self.assertEqual(code, 0)
-        self.assertIn("dry_run", out)
+        runner.assert_called_once()
+        self.assertNotIn("dry_run", runner.call_args.kwargs)
+        self.assertIn("警告", err)
 
     def test_success_exit_0_and_json(self):
         with mock.patch("gen4399.batch.run_batch", return_value=self._summary()), \
@@ -44,7 +55,7 @@ class TestBatchCommand(unittest.TestCase):
                         return_value=[mock.Mock(idcard=ID_A)]):
             code, out, _ = run([
                 "batch", "--offline", "--realname", "张三", "--idcard", ID_A,
-                "--interval", "0", "--yes", "--json",
+                "--interval", "0", "--json",
             ])
         self.assertEqual(code, 0)
         data = json.loads(out)
@@ -57,7 +68,7 @@ class TestBatchCommand(unittest.TestCase):
                         return_value=[mock.Mock(idcard=ID_A)]):
             code, _, _ = run([
                 "batch", "--offline", "--realname", "张三", "--idcard", ID_A,
-                "--interval", "0", "--yes",
+                "--interval", "0",
             ])
         self.assertEqual(code, 1)
 
@@ -69,9 +80,47 @@ class TestBatchCommand(unittest.TestCase):
                         return_value=profiles):
             run([
                 "batch", "--offline", "--realname", "张三", "--idcard", ID_A,
-                "--interval", "0", "--yes", "-c", "2",
+                "--interval", "0", "-c", "2",
             ])
         self.assertEqual(len(runner.call_args.args[0]), 2)
+
+    def test_output_file_and_offline_forwarded(self):
+        with mock.patch("gen4399.batch.run_batch",
+                        return_value=self._summary()) as runner, \
+             mock.patch("gen4399.cli._load_identity_profiles",
+                        return_value=[mock.Mock(idcard=ID_A)]):
+            code, _, _ = run([
+                "batch", "--offline", "--realname", "张三", "--idcard", ID_A,
+                "--interval", "0", "--output-file", "acc.json",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(runner.call_args.kwargs["output"], "acc.json")
+        self.assertIs(runner.call_args.kwargs["verify_username"], False)
+        self.assertNotIn("dry_run", runner.call_args.kwargs)
+
+    def test_removed_yes_and_dry_run_are_rejected(self):
+        for flag in ("--yes", "--dry-run"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(SystemExit) as ctx:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        cli.build_subcommand_parser().parse_args(["batch", flag])
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_output_dir_writes_summary(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch("gen4399.batch.run_batch",
+                        return_value=self._summary()), \
+             mock.patch("gen4399.cli._load_identity_profiles",
+                        return_value=[mock.Mock(idcard=ID_A)]):
+            code, _, _ = run([
+                "batch", "--offline", "--realname", "张三", "--idcard", ID_A,
+                "--interval", "0", "--json", "--output", tmp,
+            ])
+            files = list(Path(tmp).glob("batch.json"))
+            data = json.loads(files[0].read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(data["success"], 1)
 
 
 class TestCaptchaCommand(unittest.TestCase):
@@ -139,3 +188,17 @@ class TestCaptchaFetch(unittest.TestCase):
                 "captcha", "fetch", "--count", "1", "--dir", tmp, "--interval", "0",
             ])
         self.assertEqual(code, 1)
+
+    def test_fetch_uses_timeout_and_retry_policy(self):
+        session = mock.Mock()
+        session.get.return_value = mock.Mock(status=500, raw=b"")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "gen4399.remote._http.RemoteSession", return_value=session
+        ) as session_cls:
+            run([
+                "captcha", "fetch", "--count", "1", "--dir", tmp,
+                "--interval", "0", "--timeout", "3", "--retries", "4",
+            ])
+        kwargs = session_cls.call_args.kwargs
+        self.assertEqual(kwargs["timeout"], 3)
+        self.assertEqual(kwargs["policy"].attempts, 4)

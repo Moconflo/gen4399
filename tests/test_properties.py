@@ -1,4 +1,10 @@
-"""基于 hypothesis 的属性测试（未安装 hypothesis 时自动跳过）。"""
+"""基于 hypothesis 的属性测试。
+
+顶层 ``import pytest`` 说明本模块需要 pytest：未安装 pytest 时在导入阶段就会
+失败，而不是被 unittest 跳过；安装 pytest 后若缺少 hypothesis，则由
+``pytest.importorskip`` 跳过。覆盖随机长度密码/用户名的合法性、批量唯一性、
+用户名字符集，以及随机文本不会让身份行解析崩溃。
+"""
 
 import pytest
 

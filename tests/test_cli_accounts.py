@@ -1,4 +1,12 @@
-"""CLI `gen4399 accounts` 子命令测试。"""
+"""CLI ``gen4399 accounts`` 子命令测试。
+
+用临时 ``accounts.json`` 覆盖 ``stats`` / ``list`` / ``export`` / ``dedupe`` /
+``check``：密码默认打码、``--include-secrets`` 才显示；导出 CSV 文件权限为
+0600；``dedupe`` 直接原地重写（没有预演模式），``--json`` 输出
+``{before, after, removed}``；``export`` / ``check`` 的 ``--json`` 输出；
+``check`` 把 ``--timeout`` / ``--retries`` 传给 ``check_accounts``；文件缺失时
+退出码为 2。
+"""
 
 import contextlib
 import io
@@ -7,6 +15,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from gen4399 import cli
 
@@ -77,13 +86,53 @@ class TestAccountsCommand(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(out.strip().splitlines()), 3)
 
-    def test_dedupe_dry_run_keeps_file(self):
+    def test_export_json_stdout(self):
         code, out, _ = run([
-            "accounts", "dedupe", "--file", str(self.path), "--dry-run",
+            "accounts", "export", "--file", str(self.path), "--json",
         ])
+        data = json.loads(out)
         self.assertEqual(code, 0)
-        self.assertIn("可去掉 1 条", out)
-        self.assertEqual(len(json.loads(self.path.read_text())), 3)
+        self.assertEqual(len(data), 3)
+        self.assertNotIn("p1", out)
+
+    def test_dedupe_json(self):
+        code, out, _ = run([
+            "accounts", "dedupe", "--file", str(self.path), "--json",
+        ])
+        data = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual(data, {
+            "before": 3, "after": 2, "removed": 1,
+        })
+        self.assertEqual(len(json.loads(self.path.read_text())), 2)
+
+    def test_check_json_and_retry_options(self):
+        item = {
+            "username": "aaa", "kind": "success", "ok": True,
+            "message": "ok", "record": _RECORDS[0],
+        }
+        with mock.patch(
+            "gen4399.account.check_accounts", return_value=[item]
+        ) as checker:
+            code, out, _ = run([
+                "accounts", "check", "--file", str(self.path), "--json",
+                "--timeout", "4", "--retries", "2", "--delay", "0",
+            ])
+        data = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["checked"], 1)
+        self.assertEqual(data["alive"], 1)
+        self.assertEqual(data["results"][0]["username"], "aaa")
+        self.assertEqual(checker.call_args.kwargs["timeout"], 4)
+        self.assertEqual(checker.call_args.kwargs["retry_policy"].attempts, 2)
+
+    def test_dedupe_dry_run_flag_removed(self):
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cli.build_subcommand_parser().parse_args([
+                    "accounts", "dedupe", "--dry-run",
+                ])
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_dedupe_rewrites(self):
         code, out, _ = run(["accounts", "dedupe", "--file", str(self.path)])

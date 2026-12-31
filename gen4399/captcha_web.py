@@ -2,12 +2,23 @@
 
 为什么不能像 unified 那样直接用模板：web 这套验证码有两种渲染风格
 （细线描边 + 3D 实心块），而且带斜体，跟 unified 的 60×30 不是同一套字形。
-实测把 150×45 缩到 60×30 再套 unified 模板、或者用 9 个样本做模板匹配，
-字符准确率都只有 18%~33%，不够用。
+早期实测（当时的数据）：把 150×45 缩到 60×30 再套 unified 模板、或者用 9 个
+样本做模板匹配，字符准确率都只有 18%~33%，不够用，所以没有采用。
 
-所以这里走「自学习」：字形先做**骨架化**（描边和实心块细化后形状接近），
-归一化后按 chamfer 距离做最近邻；每成功解一次（服务端 ``verifyCode`` 判定通过）
-就把这次的 4 个字形连同答案存进字库。用得越多越准。
+这里的做法是「自学习」：
+
+* :func:`segment_glyphs` 用列投影把 4 个字形切开（不足/多出 4 段时按墨量切开、
+  按间隙合并），再对每个字形做 Zhang-Suen **骨架化**（描边和实心块细化后形状
+  接近）并归一化到 24×32；
+* 匹配用 chamfer 距离（24×32 网格上的两遍扫描曼哈顿距离变换）+ 相邻 ±1 像素
+  平移增强，做最近邻；
+* 自学习：服务端 ``verifyCode`` 判定通过（``accepted=True``）时，把这 4 个字形
+  连同答案写进字库（:func:`learning_captcha_solver` 的 ``solver.feedback``），
+  每个字符最多留 12 个样本。用得越多越准。
+
+字库默认在 ``~/.gen4399/web_captcha_bank.json``；用默认路径且读出来是空的时候，
+:class:`WebCaptchaBank` 会回退到随库附带的种子字库（见 :func:`seed_bank_path`）。
+解码与 unified 一样依赖本机 ImageMagick（``magick`` / ``convert``）。
 
 >>> from gen4399.captcha_web import learning_captcha_solver
 >>> solver = learning_captcha_solver()      # doctest: +SKIP
@@ -44,17 +55,35 @@ _MAX_DISTANCE = 4.2
 
 
 def default_bank_path() -> Path:
-    """默认字库位置（``~/.gen4399/web_captcha_bank.json``）。"""
+    """默认字库位置（``~/.gen4399/web_captcha_bank.json``）。
+
+    该文件由 :meth:`WebCaptchaBank.save` 在自学习写入时创建（权限 ``0600``），
+    用户首次使用前通常并不存在。
+    """
     return Path.home() / ".gen4399" / "web_captcha_bank.json"
 
 
 def seed_bank_path() -> Path:
-    """随库附带的种子字库（26 个已标注样本）。"""
+    """随库附带的种子字库（``_web_captcha_seed.json``）。
+
+    内容是 JSON 对象 ``字符 -> [字形样本, ...]``：**29 个字符、共 414 个字形
+    样本**（字符集 ``23789ABCDEFGHJKLMNPQRSTUVWXYZ``，即不含 ``0/1/4/5/6/I/O``）。
+    每个字形是 :func:`_pack` 压缩后的点集字符串，不是原始图片。个别字符的样本数
+    超过 :data:`_MAX_PER_CHAR`（如 ``C`` 27 个、``E`` 31 个），加载时会全部读入，
+    之后 :meth:`WebCaptchaBank.add` 新增时才会按上限 12 个滚动淘汰。
+    """
     return Path(__file__).with_name("_web_captcha_seed.json")
 
 
 def _decode(image: bytes) -> tuple[int, int, bytes]:
-    """用 ImageMagick 把任意图片解成 RGB 像素。"""
+    """用 ImageMagick 把任意图片解成 RGB 像素（8 位 PPM）。
+
+    Returns:
+        ``(宽, 高, 像素数据)``。
+
+    Raises:
+        CaptchaSolverError: 找不到 ImageMagick、解码失败或 PPM 头异常。
+    """
     tool = shutil.which("magick") or shutil.which("convert")
     if tool is None:
         raise CaptchaSolverError("需要 ImageMagick（magick/convert）来解码验证码图片")
@@ -71,6 +100,11 @@ def _decode(image: bytes) -> tuple[int, int, bytes]:
 
 
 def _rows(image: bytes) -> tuple[int, int, list[int]]:
+    """二值化成逐行墨位图（RGB 均值 < :data:`_THR` 记为墨）。
+
+    Returns:
+        ``(宽, 高, 每行一个位掩码的列表)``。
+    """
     width, height, data = _decode(image)
     rows = []
     for y in range(height):
@@ -85,6 +119,10 @@ def _rows(image: bytes) -> tuple[int, int, list[int]]:
 
 
 def _spans(width: int, height: int, rows: list[int]) -> list[tuple[int, int]]:
+    """按列投影找墨迹区间：先取连续有墨的列，再合并间距 <= 2 的相邻区间。
+
+    最后交给 :func:`_force_four` 整理成 4 段（返回的区间数不保证一定是 4）。
+    """
     cols = [sum(1 for y in range(height) if rows[y] >> x & 1) for x in range(width)]
     spans: list[tuple[int, int]] = []
     start = None
@@ -135,7 +173,11 @@ def _force_four(
 
 
 def _thin(sub: list[list[int]], max_iter: int = 40) -> list[list[int]]:
-    """Zhang-Suen 细化（把描边 / 实心块都收敛成单像素骨架）。"""
+    """Zhang-Suen 细化（把描边 / 实心块都收敛成单像素骨架）。
+
+    原地修改 ``sub``（1 为墨、0 为底），最多迭代 ``max_iter`` 轮；边缘一圈不参与
+    判定。返回同一个列表。
+    """
     h, w = len(sub), len(sub[0])
     changed = True
     iteration = 0
@@ -180,6 +222,10 @@ def _thin(sub: list[list[int]], max_iter: int = 40) -> list[list[int]]:
 
 
 def _normalize(points: set[tuple[int, int]]) -> list[list[int]]:
+    """把字形点集按外接框拉伸到 :data:`_W` × :data:`_H` 画布。
+
+    空点集返回空列表；输出是按 ``(x, y)`` 排序的去重点列表。
+    """
     if not points:
         return []
     xs = [p[0] for p in points]
@@ -199,7 +245,8 @@ def segment_glyphs(image: bytes) -> list[list[list[int]]]:
     """把验证码切成 4 个归一化字形（骨架点集）。
 
     Returns:
-        长度为 4 的列表；切不出 4 个字形时返回空列表。
+        长度为 4 的列表，每项是该字形的 ``[[x, y], ...]`` 归一化骨架点集；
+        解码失败、切不出 4 段、或某段没有任何墨像素时返回空列表 ``[]``。
     """
     try:
         width, height, rows = _rows(image)
@@ -234,7 +281,7 @@ _PACK = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 
 def _pack(points: list[list[int]]) -> str:
-    """把点集压成一个短字符串（每点 2 字符），用于字库存储。"""
+    """把点集压成一个短字符串（每点 2 字符，x/y 各查 :data:`_PACK`），用于字库存储。"""
     return "".join(_PACK[x] + _PACK[y] for x, y in points)
 
 
@@ -248,12 +295,16 @@ def _unpack(text: str) -> list[list[int]]:
     ]
 
 
-#: 数据增强：每个样本再生成 ±1 像素平移的变体（实测字符准确率 73% → 80%）
+#: 数据增强：每个样本再生成 ±1 像素平移的变体（早期实测当时字符准确率
+#: 73% → 80%，当前未复测；只用于匹配，不写回字库）
 _SHIFTS = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))
 
 
 def _variants(points: list[list[int]]) -> list[list[list[int]]]:
-    """生成平移增强后的变体（用于匹配，不写回字库）。"""
+    """生成平移增强后的变体（用于匹配，不写回字库）。
+
+    返回 5 个点集：原样 + 右/左/下/上各平移 1 像素（平移后夹到画布内）。
+    """
     out = [points]
     for dx, dy in _SHIFTS[1:]:
         out.append(
@@ -298,33 +349,50 @@ def _distance_map(points: list[list[int]]) -> list[int]:
 
 
 def _chamfer(points: list[list[int]], dmap: list[int]) -> float:
+    """单侧 chamfer 距离：``points`` 各点到 ``dmap`` 对应距离的平均值（空点集给 99.0）。"""
     if not points:
         return 99.0
     return sum(dmap[y * _W + x] for x, y in points) / len(points)
 
 
 def _distance(a: list[list[int]], b: list[list[int]]) -> float:
+    """两个字形点集的双向平均 chamfer 距离（任一方为空时给 99.0）。
+
+    目前模块内没有调用它的地方（匹配走 :meth:`WebCaptchaBank.rank` 里的内联
+    计算，以便复用缓存的距离变换）；保留作对照用。
+    """
     if not a or not b:
         return 99.0
     return (_chamfer(a, _distance_map(b)) + _chamfer(b, _distance_map(a))) / 2
 
 
 class WebCaptchaBank:
-    """字形字库：``字符 -> [归一化骨架点集, ...]``。"""
+    """字形字库：``字符 -> [归一化骨架点集, ...]``。
+
+    构造时读取 ``path``（不给就用 :func:`default_bank_path`）；若读出来是空的、
+    且用的正是默认路径，就把随库附带的种子字库（:func:`seed_bank_path`）读进
+    内存作为初始样本，但 ``self.path`` 仍指向用户字库路径——之后 :meth:`save`
+    写用户字库，不会改写包内种子文件。显式传入的其它路径为空时**不会**回退种子。
+
+    每个字符最多保留 :data:`_MAX_PER_CHAR`（12）个样本（超出时 :meth:`add`
+    丢掉最旧的一个）。:meth:`save` 用「写临时文件 + ``os.replace``」的原子方式
+    写回，文件权限 ``0600``；磁盘上的格式是 ``字符 -> [压缩点集字符串, ...]``。
+    """
 
     def __init__(self, path: "str | os.PathLike[str] | None" = None) -> None:
         self.path = Path(path) if path is not None else default_bank_path()
         self.glyphs: dict[str, list[list[list[int]]]] = {}
         self._maps: dict[tuple, list[int]] = {}
         self.load()
-        if not self.glyphs:
-            # 用户字库还不存在 → 先用随库附带的种子，保证开箱即用
-            self.path = seed_bank_path() if Path(self.path) == default_bank_path() else self.path
-            self.load()
+        if not self.glyphs and Path(self.path) == default_bank_path():
+            # 用户字库还不存在 → 先用随库附带的种子，保证开箱即用；
+            # 只读种子到内存，self.path 保持用户字库路径，保存时写用户字库。
+            self._load_from(seed_bank_path())
 
-    def load(self) -> None:
+    def _load_from(self, path: Path) -> None:
+        """从 ``path`` 读一份字库到 ``self.glyphs``（读不到就保持原样）。"""
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
         if isinstance(raw, dict):
@@ -334,7 +402,22 @@ class WebCaptchaBank:
                 if isinstance(v, list)
             }
 
+    def load(self) -> None:
+        """从 ``self.path`` 读字库；文件不存在、不是合法 JSON 或结构不符时保持原样。
+
+        磁盘格式是 ``{字符: [压缩点集字符串, ...]}``；``_unpack`` 也兼容旧格式
+        ``[[x, y], ...]``。读到后整份替换 ``self.glyphs``（不合并），本方法
+        也不清空匹配缓存 ``_maps``（由 :meth:`add` 清空）。
+        """
+        self._load_from(self.path)
+
     def save(self) -> None:
+        """把字库写回 ``self.path``（先写 ``<name>.tmp`` 再 ``os.replace``，权限 0600）。
+
+        目录不存在会创建；写入内容为 ``{字符: [压缩点集字符串, ...]}`` 的 UTF-8
+        JSON。磁盘错误会向上抛（调用方 :func:`learning_captcha_solver` 的
+        ``feedback`` 只吞 ``OSError``）。
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
         packed = {
@@ -349,10 +432,15 @@ class WebCaptchaBank:
         os.replace(tmp, self.path)
 
     def __len__(self) -> int:
+        """字库里的字形样本总数（所有字符的样本数之和）。"""
         return sum(len(v) for v in self.glyphs.values())
 
     def add(self, char: str, glyph: list[list[int]]) -> None:
-        """把一个字形样本加进字库（每个字符最多 ``_MAX_PER_CHAR`` 个）。"""
+        """把一个字形样本加进字库（每个字符最多 :data:`_MAX_PER_CHAR` 个）。
+
+        空字形或 ``char`` 长度不为 1 时什么都不做；超出上限时丢掉该字符最旧的
+        样本。每次加入都会清空匹配缓存 ``_maps``。
+        """
         if not glyph or len(char) != 1:
             return
         bucket = self.glyphs.setdefault(char, [])
@@ -369,7 +457,12 @@ class WebCaptchaBank:
         return scored[0][1], scored[0][0]
 
     def rank(self, glyph: list[list[int]]) -> list[tuple[float, str]]:
-        """按距离从近到远返回 ``[(距离, 字符), ...]``（含平移增强）。"""
+        """按距离从近到远返回 ``[(距离, 字符), ...]``（每个字符一行）。
+
+        距离取该字符所有样本 × 所有平移增强里的最小值；字形为空或字库为空时
+        返回空列表。距离变换结果按 ``(字符, 样本下标, 变体下标)`` 缓存在
+        ``_maps`` 里。
+        """
         if not glyph or not self.glyphs:
             return []
         query_map = _distance_map(glyph)
@@ -391,15 +484,19 @@ class WebCaptchaBank:
 
 
 def benchmark(directory: "str | os.PathLike[str]", *, labels=None, ext: str = ".png") -> dict:
-    """对目录里已标注的样本做留一法评估。
+    """对目录里已标注的样本做留一法评估（每次用其余样本当字库，逐字比对）。
 
     Args:
         directory: 图片目录。
-        labels: ``{文件名: 答案}`` 映射；不给则读同目录的 ``labels.json``。
-        ext: 图片后缀。
+        labels: ``{文件名（不含后缀）: 4 字答案}`` 映射；不给则读同目录的
+            ``labels.json``。答案长度不是 4 或含 ``?`` 的条目会被跳过。
+        ext: 图片后缀；按 ``<stem><ext>``、``cap_<stem><ext>``、``<stem>``
+            的先后顺序找图片，找不到就跳过该条目。
 
     Returns:
-        ``{"samples": n, "chars": ok, "total": n*4, "accuracy": float}``。
+        ``{"samples": n, "chars": ok, "total": n*4, "accuracy": float}``；
+        没有任何可用样本时 ``total=0``、``accuracy=0.0``。切不出 4 个字形的
+        图片不计入 ``samples``。
     """
     directory = Path(directory)
     if labels is None:
@@ -442,6 +539,11 @@ def benchmark(directory: "str | os.PathLike[str]", *, labels=None, ext: str = ".
 
 
 def _accepts_hint(fn) -> bool:
+    """判断一个回调是否接受第二个参数（用来决定要不要传「参考识别结果」提示）。
+
+    用 ``inspect.signature`` 数形参个数（>= 2 即认为接受）；取不到签名时按
+    「不接受」处理。
+    """
     try:
         import inspect
 
@@ -460,16 +562,28 @@ def learning_captcha_solver(
 ):
     """构造一个「先查字库、没把握就问人」的 web 验证码识别器。
 
+    识别时先 :func:`segment_glyphs` 切 4 个字形，逐个用字库
+    :meth:`WebCaptchaBank.rank` 取最近邻：任一字形「没把握」（最近距离
+    > ``max_distance``、最近两个不同字符的距离差 < ``min_margin``、字库为空
+    或切不出字形）整串就交给 ``prompt``。全部有把握且切出 4 个字符时直接返回。
+
     Args:
-        bank_path: 字库路径，默认 ``~/.gen4399/web_captcha_bank.json``。
-        prompt: 人工输入函数 ``(图片字节) -> str``；不给就不问。
-        out: 提示输出流（默认 stdout）。
+        bank_path: 字库路径，默认 ``~/.gen4399/web_captcha_bank.json``（走
+            :class:`WebCaptchaBank`，用默认路径且为空时会回退种子字库）。
+        prompt: 人工输入函数 ``(图片字节) -> str``；接受 2 个参数时会以
+            ``(image, hint)`` 调用（``hint`` 是「参考：<自动结果>」提示）；
+            不给就不问，直接返回自动结果（可能含 ``?``）。
+        out: 保留参数，**当前实现未使用**（提示输出由 ``prompt`` 自己决定）。
         max_distance: 最近邻距离超过它就认为「没把握」。
-        min_margin: 最近两个候选的距离差小于它也算「没把握」（宁可不答）。
+        min_margin: 最近两个不同字符的距离差小于它也算「没把握」（宁可不答）。
 
     Returns:
-        ``solver(image_bytes) -> str``，并带一个
-        ``solver.feedback(image_bytes, code, accepted)`` 方法：解对时把字形存进字库。
+        ``solver(image_bytes) -> str``，带两个附加属性：
+
+        * ``solver.feedback(image_bytes, code, accepted)``：``accepted`` 为真、
+          ``code`` 长度 4 且能切出 4 个字形时，把这 4 个字形按 ``code`` 逐字
+          转大写后写进字库并保存（保存失败只吞 ``OSError``）；
+        * ``solver.bank``：本次使用的 :class:`WebCaptchaBank`。
     """
     bank = WebCaptchaBank(bank_path)
     fallback = prompt
@@ -497,7 +611,12 @@ def learning_captcha_solver(
         return guess
 
     def feedback(image: bytes, code: str, accepted: bool) -> None:
-        """服务端判定通过时，把这四段字形连同答案写进字库。"""
+        """服务端 ``verifyCode`` 判定通过时，把这 4 段字形连同答案写进字库。
+
+        ``accepted`` 为假、``code`` 长度不是 4、或切不出 4 个字形时什么都不做；
+        写入时字符转大写，最后 :meth:`WebCaptchaBank.save` 落盘（``OSError``
+        被吞掉，学习失败不影响注册）。
+        """
         if not accepted or len(code) != 4:
             return
         glyphs = segment_glyphs(image)

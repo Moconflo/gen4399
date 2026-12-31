@@ -1,30 +1,80 @@
 """gen4399 的命令行入口。
 
-用法::
+支持两种调用方式：
 
-    python -m gen4399                       生成密码
-    python -m gen4399 -n 20 -c 5
-    python -m gen4399 -p lg -s gz
-    python -m gen4399 -u                    生成账号名
-    python -m gen4399 -u -n 16 -c 3
-    python -m gen4399 --check "abc123ABC"   校验密码
-    python -m gen4399 --check-username "abc12345"
-    python -m gen4399 --fetch-username           从 4399 官方接口取分配账号
-    python -m gen4399 --account                  生成账号名+密码（自动查重）
-    python -m gen4399 --form-fields web          查看注册表单字段
-    python -m gen4399 --check-form NAME PW --realname 张三 --idcard ...
-    python -m gen4399 --build-form NAME PW --realname 张三 --idcard ...
-    python -m gen4399 --prepare --realname 张三 --idcard ...   一键准备注册数据
-    python -m gen4399 --prepare --profile-file ids.txt       从 txt 批量准备
-    python -m gen4399 --prepare                              默认读取 ./sfz.txt
-    python -m gen4399 submit --realname 张三 --idcard ... --yes  真实提交（unified）
-    python -m gen4399 submit --form-path web --realname 张三 --idcard ... --yes
-    python -m gen4399 --check-available "abc12345"
-    python -m gen4399 --entropy -p abc
+* **旧版 flag 模式**（保持兼容，由 :func:`build_parser` 解析）::
 
-全局增强：``--json`` 机器可读输出、``--offline`` 跳过在线查重、
-``--output DIR`` 把结果写成 0600 文件、``--min-interval`` 批量限速、
-``--verbose`` 打印重试日志。
+      python -m gen4399                       生成 1 个 16 位密码
+      python -m gen4399 -n 20 -c 5            生成 5 个 20 位密码
+      python -m gen4399 -u -n 16 -c 3         生成 3 个 16 位账号名
+      python -m gen4399 --check "Abc12345"    校验密码
+      python -m gen4399 --check-username "abc12345"
+      python -m gen4399 --fetch-username      从官方接口取分配账号
+      python -m gen4399 --account             生成账号名+密码（默认在线查重）
+      python -m gen4399 --prepare --profile-file ids.txt   批量准备
+      python -m gen4399 --prepare             未指定身份时默认读 ./sfz.txt
+      python -m gen4399 --submit              准备并直接提交
+      python -m gen4399 --check-available "abc12345"
+      python -m gen4399 --entropy -p abc      查看熵
+
+* **2.0 子命令模式**（仅当第一个参数命中 :data:`_SUBCOMMANDS` 时启用）::
+
+      python -m gen4399 generate          # 密码/账号名生成，--kind 选类型
+      python -m gen4399 check password VALUE
+      python -m gen4399 account           # 生成账号名+密码
+      python -m gen4399 fetch [COUNT]     # 从官方接口取分配账号
+      python -m gen4399 available NAME    # 查询用户名是否可注册
+      python -m gen4399 prepare           # 只准备注册数据，不提交
+      python -m gen4399 submit            # 准备并提交，调用即提交
+      python -m gen4399 batch             # 批量注册编排
+      python -m gen4399 login             # 用账号密码登录
+      python -m gen4399 form ...          # fields / check / build
+      python -m gen4399 accounts ...      # list / stats / export / check / dedupe
+      python -m gen4399 captcha ...       # label / fetch / bench / solve
+      python -m gen4399 profile check     # 校验身份文件
+      python -m gen4399 rules             # 打印内置规则版本
+      python -m gen4399 version           # 打印版本号
+
+子命令的关键默认值：``generate --count 1``；``account --count 1``；
+``fetch [COUNT]`` 默认 1；``prepare --form-path web``；``submit --form-path
+unified``；``batch --form-path unified --interval 30 --jitter 0
+--max-failures 0``；``form check`` / ``form build`` 的 ``--form-path`` 默认
+``web``；``accounts --file accounts.json``，且 ``accounts check --delay 3.0``。
+旧版 ``--form-path`` 默认 ``web``。提交类命令（旧版 ``--submit``、``submit``、
+``batch``、``make_account.py``）调用即真实提交；旧版 ``--prepare`` / ``prepare``
+只准备、不提交。
+
+通用选项：
+
+* ``--json``：机器可读输出（各命令支持的字段不同）。
+* ``--output DIR``：把结果写成 0600 JSON；支持 generate、fetch、available、
+  prepare、submit、form build、account、login（``login.json``）、batch
+  （``batch.json``）等命令（具体文件名见各处理器）。``accounts export`` 用的是
+  ``--out``；``accounts list/stats/export/check/dedupe`` 也支持 ``--json``。
+* ``--verbose`` / ``-v``：打开调试日志（含 GET 重试）。
+* ``--show-pii``：在 prepare / submit / form build（及旧版对应 flag）中
+  显示明文身份证号 / 密码 / 姓名 / QQ；默认打码。
+* ``--offline`` 与 ``--no-verify``：跳过用户名的在线查重。``--offline`` 会被
+  prepare / account / submit / batch / available / fetch 子命令接受，也会被旧版的
+  ``--prepare`` / ``--account`` / ``--submit`` / ``--check-available`` /
+  ``--fetch-username`` 接受；``--no-verify`` 可用于 prepare / account / submit
+  子命令和旧版 flag。``batch`` 会把 ``--offline`` 传给
+  ``run_batch(verify_username=False)``。``--check-available`` / ``available`` 与
+  ``--fetch-username`` / ``fetch`` 需要联网，带 ``--offline``（或旧版
+  ``--no-verify``）时会报错并返回 2。
+* 重试与超时：``--timeout`` 默认 None，会用它的命令内部回落到
+  :data:`~gen4399.remote.DEFAULT_TIMEOUT`（10 秒）；``--retries`` /
+  ``--retry-delay`` / ``--max-total-timeout`` 全为 None 时用各调用默认策略，
+  任一给出时由 :func:`_retry_policy` 以 ``attempts=3``、``base_delay=0.5``
+  补齐。``fetch`` 另外把 ``retries`` / ``retry_delay`` 默认成 4 / 5.0。
+  ``accounts check`` 与 ``captcha fetch`` 同样读取这些重试参数。
+* 代理 / UA：``--proxy`` 与 ``--proxy-file`` 只能二选一（同时给会抛
+  ``ValueError``）；``--proxy-strategy`` 只接受 ``round-robin`` /
+  ``random``，默认 ``round-robin``；另有 ``--random-ua``、
+  ``--proxy-sticky``、``--proxy-check``。
+* ``--min-interval``：在 prepare / submit / account 以及带 ``--verify`` 的
+  generate 的逐项循环里，每项完成后等待指定秒数；batch 的节奏用
+  ``--interval`` / ``--jitter``，``accounts check`` 用 ``--delay``。
 """
 
 from __future__ import annotations
@@ -86,7 +136,11 @@ DEFAULT_PROFILE_FILE = "sfz.txt"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造参数解析器（独立出来便于测试）。"""
+    """构造旧版 flag 模式的参数解析器（独立出来便于测试）。
+
+    这里注册的默认值也会被 :func:`_legacy_defaults` 取出，供子命令解析器
+    继承后再覆盖。
+    """
     p = argparse.ArgumentParser(
         prog="gen4399",
         description="生成 / 校验符合 4399 注册规则的密码与账号名",
@@ -105,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
             '  python -m gen4399 --check-available "abc12345"\n'
             "  python -m gen4399 --entropy -p abc      查看熵\n"
             "  python -m gen4399 --prepare --profile-file ids.txt   批量准备\n"
-            "  python -m gen4399 submit --realname 张三 --idcard ... --yes\n"
+            "  python -m gen4399 submit --realname 张三 --idcard ...\n"
             "  python -m gen4399 --prepare --profile-file ids.txt --json --output out/\n"
         ),
     )
@@ -175,10 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prepare", action="store_true",
                    help="一键准备注册数据（生成用户名+密码、查重、校验、输出填表清单；不提交）")
     p.add_argument("--submit", action="store_true",
-                   help="准备并真实提交注册（web / unified 两条路径；"
-                        "默认 dry-run，需同时加 --yes 才会发送请求）")
-    p.add_argument("--yes", action="store_true",
-                   help="确认真正提交注册（--submit 不加此参数时只做 dry-run）")
+                   help="准备并直接提交注册（web / unified 两条路径）")
     p.add_argument("--app-id", default=None, metavar="APPID",
                    help="提交/查重使用的 appId，默认 u4399")
     p.add_argument("--level", type=int, default=4, metavar="N",
@@ -206,7 +257,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _build_transport(args, *, timeout, policy):
-    """按 CLI 参数构造 TransportOptions（没有代理/随机 UA 时返回 None）。"""
+    """按 CLI 参数调用 :func:`~gen4399.transport.build_transport`。
+
+    没有代理、代理池或 ``--random-ua`` 时返回 ``None``，此时传入的
+    ``timeout`` / ``policy`` 不会生效（调用方会走默认会话）。
+    """
     from .transport import build_transport
 
     return build_transport(
@@ -222,10 +277,17 @@ def _build_transport(args, *, timeout, policy):
 
 
 def _offline(args) -> bool:
+    """``--offline`` 或 ``--no-verify`` 任一为真时返回 True。"""
     return bool(args.no_verify or args.offline)
 
 
 def _retry_policy(args) -> RetryPolicy | None:
+    """按 CLI 的重试参数构造 :class:`RetryPolicy`；没有相关参数时返回 None。
+
+    三个参数都未给（全为 None）时返回 None，让各调用使用自己的默认策略；
+    否则未指定的部分用 ``attempts=3``、``base_delay=0.5`` 补齐，
+    ``total_deadline`` 取 ``--max-total-timeout``。
+    """
     if (
         args.retries is None
         and args.retry_delay is None
@@ -242,10 +304,12 @@ def _retry_policy(args) -> RetryPolicy | None:
 
 
 def _emit_json(obj) -> None:
+    """以带缩进的 JSON 输出到 stdout。"""
     print(json.dumps(obj, ensure_ascii=False, indent=2))
 
 
 def _write_json_file(path: Path, obj) -> None:
+    """写 JSON 文件：自动创建父目录，并在写完后尽量设成 0600。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=2)
@@ -256,6 +320,7 @@ def _write_json_file(path: Path, obj) -> None:
 
 
 def _maybe_output(args, filename: str, obj) -> None:
+    """若给了 ``--output DIR``，把 ``obj`` 写成 ``DIR/filename`` 并提示。"""
     if args.output:
         path = Path(args.output) / filename
         _write_json_file(path, obj)
@@ -263,6 +328,7 @@ def _maybe_output(args, filename: str, obj) -> None:
 
 
 def _warn_pii(args) -> None:
+    """给了 ``--show-pii`` 时在 stderr 提醒：输出里含明文敏感信息。"""
     if args.show_pii:
         print("# 警告：正在显示明文身份证号/密码/QQ，请勿在共享屏幕/日志中使用",
               file=sys.stderr)
@@ -348,6 +414,7 @@ def _load_identity_profiles(args):
 
 
 def _display_length(args, as_username: bool) -> int:
+    """解析生成长度：专用长度选项 > ``-n/--length`` > 对应默认值。"""
     if as_username:
         if args.username_length is not None:
             return args.username_length
@@ -362,6 +429,7 @@ def _display_length(args, as_username: bool) -> int:
 
 
 def _sleep_between(args) -> None:
+    """``--min-interval`` > 0 时在两项之间休眠指定秒数。"""
     if args.min_interval and args.min_interval > 0:
         time.sleep(args.min_interval)
 
@@ -372,7 +440,10 @@ def _sleep_between(args) -> None:
 
 
 def _cmd_check(args) -> int:
-    """--check / --check-username"""
+    """校验密码（``--check``）或账号名（``--check-username``）。
+
+    合规返回 0，不合规返回 1；``--json`` 时输出校验详情。
+    """
     if args.check is not None:
         value, violations, kind = args.check, validate(args.check), "password"
     else:
@@ -393,6 +464,7 @@ def _cmd_check(args) -> int:
 
 
 def _cmd_form_fields(args) -> int:
+    """打印指定注册路径（web / unified）的表单字段定义。"""
     form = get_form(args.form_fields)
     if args.json:
         _emit_json({
@@ -431,6 +503,11 @@ def _cmd_form_fields(args) -> int:
 
 
 def _cmd_check_form(args) -> int:
+    """本地校验一份注册表单（含身份字段），不联网、不代提交。
+
+    只有显式给了 ``--profile-file`` 时才按文件里的每个身份分别校验；否则
+    只校验一份，可配合 ``--realname`` / ``--idcard`` / ``--qq``。
+    """
     username, password = args.check_form
     if args.profile_file is not None:
         try:
@@ -477,6 +554,11 @@ def _cmd_check_form(args) -> int:
 
 
 def _cmd_prepare(args) -> int:
+    """准备注册数据：每个身份生成用户名/密码、可选查重、校验并输出。
+
+    不会提交注册。``--offline`` / ``--no-verify`` 跳过在线查重；给了
+    ``--output DIR`` 时每个身份写一份 ``bundle-XX.json``。
+    """
     policy = _retry_policy(args)
     timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
     try:
@@ -529,7 +611,13 @@ def _cmd_prepare(args) -> int:
 
 
 def _cmd_submit(args) -> int:
-    """准备并（在 --yes 时）真实提交注册；默认 dry-run。"""
+    """准备并直接提交注册（调用即提交）。
+
+    对每个身份依次调用 ``prepare_registration`` 与 ``submit_registration``。
+    单个身份出错时打印错误并继续处理后续身份（退出码 2）；结果不是
+    ``success`` 时退出码至少为 1（已为 2 时保持 2）。``--show-pii`` 只在
+    注册成功时打印刚生成的密码。
+    """
     try:
         policy = _retry_policy(args)
         timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
@@ -538,18 +626,11 @@ def _cmd_submit(args) -> int:
         return 2
     app_id = getattr(args, "app_id", None) or DEFAULT_APP_ID
     level = getattr(args, "level", 4)
-    confirmed = bool(getattr(args, "yes", False))
-    if confirmed:
-        print(
-            "# 警告：即将真实提交注册请求，仅限本人真实身份，"
-            "请确认已阅读并遵守 4399 用户协议；不要批量注册他人账号",
-            file=sys.stderr,
-        )
-    else:
-        print(
-            "# DRY-RUN：未加 --yes，不会真正提交注册（加 --yes 才发送 POST）",
-            file=sys.stderr,
-        )
+    print(
+        "# 警告：即将真实提交注册请求，仅限本人真实身份，"
+        "请确认已阅读并遵守 4399 用户协议；不要批量注册他人账号",
+        file=sys.stderr,
+    )
 
     try:
         profiles = _load_identity_profiles(args)
@@ -606,7 +687,6 @@ def _cmd_submit(args) -> int:
                 app_id=app_id,
                 level=level,
                 timeout=timeout,
-                dry_run=not confirmed,
                 retry_policy=policy,
                 captcha=captcha,
                 captcha_attempts=captcha_attempts,
@@ -619,7 +699,7 @@ def _cmd_submit(args) -> int:
         results.append(result)
         if result.ok and getattr(args, "show_pii", False):
             revealed[result.username] = bundle.password
-        if result.kind not in ("success", "dry_run"):
+        if result.kind != "success":
             rc = max(rc, 1)
         _sleep_between(args)
 
@@ -634,15 +714,7 @@ def _cmd_submit(args) -> int:
                 if idx > 1:
                     print()
                 print(f"# 身份 {idx}/{len(results)}")
-            if result.kind == "dry_run":
-                print(
-                    f"DRY-RUN: {result.username} 未提交"
-                    f"（字段 {len(result.field_names)} 个，"
-                    f"加密 {len(result.encrypted_fields)} 个）"
-                )
-                print(f"  端点: {result.endpoint or '(未发送 POST)'}")
-                print("  加 --yes 才会真正提交注册")
-            elif result.kind == "success":
+            if result.kind == "success":
                 print(f"OK: 注册成功 {result.username}")
                 if result.username in revealed:
                     print(f"  密码: {revealed[result.username]}（--show-pii，请立即保存）")
@@ -674,6 +746,11 @@ def _cmd_submit(args) -> int:
 
 
 def _cmd_build_form(args) -> int:
+    """按指定注册路径生成填表清单（参数名 -> 值），不提交。
+
+    每个身份输出一份；默认把身份证 / 密码 / 姓名 / QQ 打码，``--show-pii``
+    显示明文。``--output DIR`` 时写 ``form-fields.json``。
+    """
     username, password = args.build_form
     try:
         profiles = _load_identity_profiles(args)
@@ -703,6 +780,10 @@ def _cmd_build_form(args) -> int:
                         "relogin_pwd", "passwordveri"):
                 if key in shown_fields:
                     shown_fields[key] = "*" * len(shown_fields[key])
+            for key in ("true_name", "realname"):
+                if key in shown_fields:
+                    name = shown_fields[key]
+                    shown_fields[key] = name[:1] + "*" * max(0, len(name) - 1)
             for key in ("qq", "email"):
                 value = shown_fields.get(key)
                 if value:
@@ -734,7 +815,7 @@ def _cmd_build_form(args) -> int:
         print("\n# 提示：身份证/密码/QQ 默认打码，需要明文请加 --show-pii",
               file=sys.stderr)
         print(
-            "# 提示：本命令只生成清单；真实提交用 `gen4399 submit --yes`"
+            "# 提示：本命令只生成清单；真实提交用 `gen4399 submit`"
             "（仅限本人真实身份）",
             file=sys.stderr,
         )
@@ -744,6 +825,11 @@ def _cmd_build_form(args) -> int:
 
 
 def _cmd_account(args) -> int:
+    """生成一个或多个账号名 + 密码；默认调用官方接口查重。
+
+    ``--offline`` / ``--no-verify`` 关闭在线查重。``--output DIR`` 时写
+    ``account-XX.json``（0600，含明文密码）。
+    """
     policy = _retry_policy(args)
     timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
     count = args.count
@@ -788,6 +874,11 @@ def _cmd_account(args) -> int:
 
 
 def _cmd_check_available(args) -> int:
+    """查询用户名是否还能注册（``isExist.do``）。
+
+    需要联网，带 ``--offline`` / ``--no-verify`` 时直接报错返回 2。可用返回
+    0，不可用返回 1，请求失败返回 2。
+    """
     if _offline(args):
         print("错误：--check-available 需要联网，不能与 --offline/--no-verify 同用",
               file=sys.stderr)
@@ -815,7 +906,17 @@ def _cmd_check_available(args) -> int:
 
 
 def _cmd_captcha(args) -> int:
-    """gen4399 captcha：标注样本 / 用字库识别一张图。"""
+    """gen4399 captcha：web 验证码样本的标注 / 抓取 / 评估 / 试识别。
+
+    * ``label``：对目录里的图片切字后人工输入答案，写进自学习字库；
+    * ``fetch``：从 web 验证码接口抓图，保存为 ``cap_XXX.png``；
+    * ``bench``：对已标注目录做留一法评估；
+    * ``solve``：用字库识别一张验证码图片。
+
+    ``fetch`` 会读取 ``--timeout`` / ``--retries`` / ``--retry-delay`` /
+    ``--max-total-timeout``（经 :func:`_retry_policy`）以及代理 / 随机 UA 参数；
+    没有成功保存图片时返回 1。
+    """
     from .captcha_web import WebCaptchaBank, learning_captcha_solver, segment_glyphs
 
     if args.captcha_command == "fetch":
@@ -823,15 +924,17 @@ def _cmd_captcha(args) -> int:
 
         target = Path(args.dir)
         target.mkdir(parents=True, exist_ok=True)
+        timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
         try:
-            transport = _build_transport(args, timeout=DEFAULT_TIMEOUT, policy=None)
+            policy = _retry_policy(args)
+            transport = _build_transport(args, timeout=timeout, policy=policy)
         except (Gen4399Error, TypeError, ValueError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 2
         session = (
             transport.new_session()
             if transport is not None
-            else _http.RemoteSession(timeout=DEFAULT_TIMEOUT)
+            else _http.RemoteSession(timeout=timeout, policy=policy)
         )
         saved = 0
         for index in range(max(0, args.count)):
@@ -922,7 +1025,20 @@ def _cmd_captcha(args) -> int:
 
 
 def _cmd_batch(args) -> int:
-    """gen4399 batch：批量注册编排。"""
+    """gen4399 batch：批量注册编排。
+
+    读取身份列表（``--profile-file`` / ``--realname``+``--idcard`` / 默认
+    ``sfz.txt``），用 ``--count`` 截断（0 视为不截断），再交给
+    :func:`gen4399.batch.run_batch`。
+
+    * 调用即真实提交。
+    * ``--output-file FILE`` 作为 ``run_batch(output=...)``，启用账号落盘与
+      断点续跑；``--output DIR`` 写汇总 ``batch.json``（0600）。
+    * ``--offline`` 以 ``run_batch(verify_username=False)`` 传入，跳过 prepare
+      阶段的 ``isExist.do`` 查重。
+    * ``run_batch(verify_login=True)`` 的登录复核只传用户名/密码，不带
+      ``transport`` / ``timeout`` / 重试策略（库层现状）。
+    """
     from .batch import run_batch
 
     timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
@@ -949,16 +1065,11 @@ def _cmd_batch(args) -> int:
         print("错误：没有可用的身份信息", file=sys.stderr)
         return 2
 
-    confirmed = bool(args.yes)
-    if not confirmed:
-        print("# DRY-RUN：未加 --yes，不会真正提交（加 --yes 才发送 POST）",
-              file=sys.stderr)
-    else:
-        print(
-            f"# 警告：即将真实提交 {len(profiles)} 个注册请求；"
-            "只应使用本人真实身份，并遵守 4399 用户协议。",
-            file=sys.stderr,
-        )
+    print(
+        f"# 警告：即将真实提交 {len(profiles)} 个注册请求；"
+        "只应使用本人真实身份，并遵守 4399 用户协议。",
+        file=sys.stderr,
+    )
 
     def progress(index, total, item):
         flag = "OK " if item.ok else "FAIL"
@@ -970,9 +1081,9 @@ def _cmd_batch(args) -> int:
         path=args.form_path,
         captcha=captcha,
         transport=transport,
+        verify_username=not _offline(args),
         interval=args.interval,
         jitter=args.jitter,
-        dry_run=not confirmed,
         max_failures=args.max_failures,
         output=getattr(args, "output_file", None),
         verify_login=args.verify_login,
@@ -989,11 +1100,36 @@ def _cmd_batch(args) -> int:
             print(f"  {kind}: {count}")
         if summary.aborted:
             print("  （已按 max-failures 中止）")
+    _maybe_output(args, "batch.json", summary.to_dict())
     return 0 if summary.failed == 0 else 1
 
 
 def _cmd_accounts(args) -> int:
-    """gen4399 accounts：列出 / 统计 / 导出 / 去重本地账号文件。"""
+    """gen4399 accounts：列出 / 统计 / 导出 / 复核 / 去重本地账号文件。
+
+    二级子命令为 ``list`` / ``stats`` / ``export`` / ``check`` / ``dedupe``，
+    账号文件由 ``--file`` 指定（默认 ``accounts.json``）。相关行为：
+
+    * ``list``：密码默认打码，``--include-secrets`` 才显示明文；
+    * ``export``：``--format csv``（默认）或 ``jsonl``；``--out FILE`` 写入
+      文件（0600），否则打到 stdout；默认打码。``--json`` 时改为输出公开字段
+      的 JSON 数组（优先于 ``--format``）；
+    * ``dedupe``：按 ``(username, password)`` 去重后原地重写（没有预演模式）；
+      ``--json`` 输出 ``{before, after, removed}``；
+    * ``check``：逐个登录复核，返回码 0 表示被复核的全都可用。``--fix`` 时用
+      :func:`gen4399.account.apply_check_results` 回写：复核成功写
+      ``kind="success"``、``ok=True`` 与 ``verified_at``；登录返回
+      ``rejected`` 且文案含「用户不存在」或「密码错误」时只写 ``dead=True``
+      （不改 ``kind`` / ``ok``）；其它结果不改。只有发生变化的条数大于 0 时
+      才重写文件，``--fix`` 不改变退出码。``--json`` 输出
+      ``{checked, alive, results}``，给了 ``--fix`` 时再加 ``changed``，同时
+      不再打印逐条文本。
+
+    ``check`` 的 ``--timeout`` / ``--retries`` / ``--retry-delay`` /
+    ``--max-total-timeout`` 会经 :func:`_retry_policy` 传到
+    :func:`gen4399.account.check_accounts` 的登录请求；``--limit`` /
+    ``--delay`` 生效；代理与随机 UA 参数会构造 transport 并传下去。
+    """
     from .account import (
         account_stats,
         accounts_to_csv,
@@ -1021,42 +1157,69 @@ def _cmd_accounts(args) -> int:
     if cmd == "check":
         from .account import apply_check_results, check_accounts
 
+        timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
         try:
-            transport = _build_transport(
-                args, timeout=DEFAULT_TIMEOUT, policy=None
-            )
+            policy = _retry_policy(args)
+            transport = _build_transport(args, timeout=timeout, policy=policy)
         except (Gen4399Error, TypeError, ValueError, OSError) as exc:
             print(f"错误：{exc}", file=sys.stderr)
             return 2
         results = []
         for item in check_accounts(
             records,
-            timeout=DEFAULT_TIMEOUT,
+            timeout=timeout,
             transport=transport,
             limit=args.limit,
             delay=args.delay,
+            retry_policy=policy,
         ):
             results.append(item)
+            if args.json:
+                continue
             flag = "OK  " if item["ok"] else "FAIL"
             print(f"{flag} {item['username']:<20} {item['kind']:<10} {item['message'][:50]}")
         alive = sum(1 for r in results if r["ok"])
-        print(f"复核 {len(results)} 个：可用 {alive}，其余 {len(results) - alive}")
+        changed = 0
         if args.fix:
             updated, changed = apply_check_results(records, results)
             if changed:
                 _write_private(
                     args.file, json.dumps(updated, ensure_ascii=False, indent=2)
                 )
-            print(f"已回写 {changed} 条到 {args.file}")
+        if args.json:
+            payload = {
+                "checked": len(results),
+                "alive": alive,
+                "results": [
+                    {
+                        "username": r["username"],
+                        "kind": r["kind"],
+                        "ok": r["ok"],
+                        "message": r["message"],
+                    }
+                    for r in results
+                ],
+            }
+            if args.fix:
+                payload["changed"] = changed
+            _emit_json(payload)
+        else:
+            print(f"复核 {len(results)} 个：可用 {alive}，其余 {len(results) - alive}")
+            if args.fix:
+                print(f"已回写 {changed} 条到 {args.file}")
         return 0 if all(r["ok"] for r in results) else 1
 
     if cmd == "dedupe":
         unique, removed = dedupe_accounts(records)
-        if args.dry_run:
-            print(f"可去掉 {removed} 条重复（共 {len(records)} 条）")
-            return 0
         _write_private(args.file, json.dumps(unique, ensure_ascii=False, indent=2))
-        print(f"已去重：{len(records)} → {len(unique)} 条（去掉 {removed} 条）")
+        if args.json:
+            _emit_json({
+                "before": len(records),
+                "after": len(unique),
+                "removed": removed,
+            })
+        else:
+            print(f"已去重：{len(records)} → {len(unique)} 条（去掉 {removed} 条）")
         return 0
 
     if cmd == "list":
@@ -1075,11 +1238,19 @@ def _cmd_accounts(args) -> int:
             )
         return 0
 
-    text = (
-        accounts_to_csv(records, include_secrets=args.include_secrets)
-        if args.format == "csv"
-        else accounts_to_jsonl(records, include_secrets=args.include_secrets)
-    )
+    if args.json:
+        from .account import _public
+
+        payload = [
+            _public(r, include_secrets=args.include_secrets) for r in records
+        ]
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+    else:
+        text = (
+            accounts_to_csv(records, include_secrets=args.include_secrets)
+            if args.format == "csv"
+            else accounts_to_jsonl(records, include_secrets=args.include_secrets)
+        )
     if args.out:
         _write_private(args.out, text)
         print(f"已导出 {len(records)} 条到 {args.out}（0600）")
@@ -1105,7 +1276,13 @@ def _write_private(path: str, text: str) -> None:
 
 
 def _cmd_login(args) -> int:
-    """gen4399 login：用账号密码登录，打印结果与 Cookie 名。"""
+    """gen4399 login：用账号密码登录并打印结果。
+
+    文本模式成功时打印的说明里包含服务端下发的登录 Cookie **名字**；
+    ``--json`` 输出 :meth:`~gen4399.login.LoginResult.to_dict` 的脱敏字典
+    （含 Cookie 名，不含值）。未给 ``--password`` 时从终端交互输入（不回显）。
+    ``--output DIR`` 时写 ``login.json``（0600，内容同 ``--json`` 的脱敏字典）。
+    """
     import getpass
 
     from .login import login as do_login
@@ -1146,10 +1323,18 @@ def _cmd_login(args) -> int:
         print(f"  说明: {result.message}")
     else:
         print(f"FAIL[{result.kind}]: {result.username} → {result.message}")
+    _maybe_output(args, "login.json", result.to_dict())
     return 0 if result.ok else 1
 
 
 def _cmd_fetch(args) -> int:
+    """从官方注册面板接口获取服务端分配的用户名。
+
+    需要联网，带 ``--offline`` / ``--no-verify`` 时直接报错返回 2。取号接口的
+    外层尝试轮数默认 4、首次重试间隔默认 5.0 秒（可被 ``--retries`` /
+    ``--retry-delay`` 覆盖）；``--verify`` 会对拿到的名字再查一次
+    ``isExist.do``。``--output`` 时写 ``fetched-usernames.json``。
+    """
     if _offline(args):
         print("错误：--fetch-username 需要联网，不能与 --offline/--no-verify 同用",
               file=sys.stderr)
@@ -1181,6 +1366,15 @@ def _cmd_fetch(args) -> int:
 
 
 def _cmd_generate(args) -> int:
+    """生成密码或账号名；``--entropy`` 时只输出熵估算。
+
+    ``args.username`` 为真（旧版 ``-u``，或子命令 ``--kind username`` 归一化
+    而来）时生成账号名。带 ``--verify`` 且生成账号名时逐个调用
+    :func:`~gen4399.remote.generate_available_username`，并应用
+    ``--min-interval``；否则走本地生成。``--output`` 时写
+    ``generated.json``。末尾会在 stderr 打印长度 / 字符集 / 熵摘要，随机部分
+    少于 8 位时给出警告。
+    """
     as_username = args.username
     charset = USERNAME_CHARSET if as_username else CHARSET
     length = _display_length(args, as_username)
@@ -1471,11 +1665,10 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
                     help="连续失败 N 次就中止（0 = 不中止）")
     bt.add_argument("--verify-login", action="store_true",
                     help="每个号注册成功后立刻登录复核")
-    bt.add_argument("--yes", action="store_true", help="真正提交（默认 dry-run）")
-    bt.add_argument("--dry-run", action="store_true",
-                    help="显式声明不提交（默认行为，写出来更清楚）")
     bt.add_argument("--offline", action="store_true",
                     help="跳过用户名查重（只影响 prepare 阶段的 isExist.do）")
+    bt.add_argument("--output-file", default=None, metavar="FILE",
+                    help="账号记录文件；传入后启用落盘与断点续跑（默认不写）")
     _add_identity_opts(bt)
     _add_io_opts(bt)
     _add_remote_opts(bt)
@@ -1552,9 +1745,8 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
 
     ad = asub.add_parser("dedupe", help="按 (账号, 密码) 去重并原地重写")
     _acct_base(ad)
-    ad.add_argument("--dry-run", action="store_true", help="只报告，不改文件")
 
-    subcmd = new("submit", "准备并提交注册（web / unified；默认 dry-run，需 --yes）")
+    subcmd = new("submit", "准备并提交注册（web / unified；调用即提交）")
     subcmd.add_argument(
         "--form-path", choices=["web", "unified"], default="unified",
         help="注册路径，默认 unified（推荐）；web 走 web.4399.com 用户中心",
@@ -1568,10 +1760,8 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     subcmd.add_argument("--no-verify", action="store_true")
     subcmd.add_argument(
         "--offline", action="store_true",
-        help="跳过用户名在线查重（dry-run/提交本身仍需联网）",
+        help="跳过用户名在线查重（提交本身仍需联网）",
     )
-    subcmd.add_argument("--yes", action="store_true",
-                        help="确认真正发送 POST；不加时只做 dry-run")
     subcmd.add_argument("--show-pii", action="store_true",
                         help="注册成功时在终端打印刚生成的密码（默认不打印）")
     _add_identity_opts(subcmd)
@@ -1615,6 +1805,10 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_profile_check(args) -> int:
+    """校验身份文件（``--profile-file``，未指定时默认 ``./sfz.txt``）。
+
+    全部合法返回 0；读取或校验失败返回 2。``--json`` 时输出打码后的身份。
+    """
     try:
         profiles = _load_identity_profiles(args)
     except (Gen4399Error, TypeError, ValueError, OSError) as exc:
@@ -1637,6 +1831,7 @@ def _cmd_profile_check(args) -> int:
 
 
 def _cmd_rules(_args) -> int:
+    """打印内置规则版本、核对日期与规则来源 URL。"""
     print(f"4399 rules {RULES_VERSION}（核对于 {RULES_CHECKED_AT}）")
     for url in RULES_SOURCES:
         print(f"  - {url}")
@@ -1684,12 +1879,18 @@ def _normalize_subcommand(args) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 主函数。返回退出码：0 成功，1 校验失败，2 参数/远程错误。
+    """CLI 主函数。返回退出码：0 成功，1 结果未通过，2 参数/身份文件/远程等错误。
+
+    具体退出码由各命令处理器决定（例如 ``captcha fetch`` 没抓到图返回 1）。
 
     两种调用方式：
 
     * 旧 flag 模式：``gen4399 -n 20 -c 5``（保持兼容）
     * 2.0 子命令：``gen4399 generate -n 20`` / ``gen4399 check password ...``
+
+    只有 ``argv[0]`` 命中 :data:`_SUBCOMMANDS` 时才走子命令解析；``version`` /
+    ``rules`` / ``profile`` 在归一化字段之前直接处理。旧 flag 模式下的处理
+    顺序见函数末尾的 ``if`` 分支。
     """
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in _SUBCOMMANDS:

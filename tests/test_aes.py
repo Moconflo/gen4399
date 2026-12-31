@@ -1,4 +1,10 @@
-"""gen4399._aes 单元测试（只用标准库 unittest，不联网）。"""
+"""``gen4399._aes`` 单元测试（离线，只用标准库 unittest）。
+
+覆盖真实抓包样本解密、CryptoJS ``Salted__`` 输出结构、加密/解密往返、
+各类格式与填充错误的 ``CryptoError``、参数类型错误、AES-256/CBC/PKCS#7/EVP
+内部原语，以及源码只 import 标准库。pycryptodome 只用于可选的独立实现交叉
+验证，未安装时相关类由 ``skipUnless`` 跳过。
+"""
 
 import ast
 import base64
@@ -75,7 +81,10 @@ def _bad_utf8_ciphertext() -> str:
 
 
 class TestKnownSample(unittest.TestCase):
-    """真实抓包样本必须能解密（最重要的一条契约）。"""
+    """真实抓包样本必须能用默认口令解密（最重要的一条契约）。
+
+    同时锁定样本结构（8 字节 salt + 一个 16 字节密文块）与默认常量值。
+    """
 
     def test_decrypt_known_sample(self):
         self.assertEqual(decrypt_aes(KNOWN_CIPHERTEXT), KNOWN_PLAINTEXT)
@@ -97,7 +106,11 @@ class TestKnownSample(unittest.TestCase):
 
 
 class TestEncryptFormat(unittest.TestCase):
-    """加密输出的结构：Salted__ + 随机 salt + Base64。"""
+    """加密输出的结构：Base64 编码的 ``Salted__`` + 随机 8 字节 salt + 密文。
+
+    覆盖每次调用 salt 不同、不同明文长度对应的密文块数（含空串补成 1 块），
+    以及输出可按严格 Base64 解码。
+    """
 
     def test_starts_with_salted_prefix(self):
         for plaintext in ("123456", "", "中文密码", "😀" * 20):
@@ -139,7 +152,11 @@ class TestEncryptFormat(unittest.TestCase):
 
 
 class TestRoundTrip(unittest.TestCase):
-    """encrypt_aes / decrypt_aes 往返。"""
+    """``encrypt_aes`` / ``decrypt_aes`` 往返。
+
+    覆盖空串、ASCII、Unicode/emoji/换行、自定义口令、bytes 与 str 口令等价，
+    以及 0~32 个汉字的长度遍历。
+    """
 
     def test_empty_string(self):
         self.assertEqual(decrypt_aes(encrypt_aes("")), "")
@@ -180,7 +197,11 @@ class TestRoundTrip(unittest.TestCase):
 
 
 class TestCryptoError(unittest.TestCase):
-    """所有格式/填充错误都必须是 CryptoError。"""
+    """所有格式/填充/解密错误都必须是 ``CryptoError``。
+
+    覆盖非法 Base64、缺 ``Salted__`` 前缀、盐或密文过短、密文不按块对齐、
+    填充非法、明文 UTF-8 非法、口令错误和全零密文块。
+    """
 
     def test_crypto_error_is_gen4399_error(self):
         self.assertTrue(issubclass(CryptoError, Gen4399Error))
@@ -254,7 +275,11 @@ class TestTypeError(unittest.TestCase):
 
 
 class TestAesPrimitives(unittest.TestCase):
-    """AES-256 / CBC / PKCS#7 的内部实现正确性。"""
+    """AES-256 / CBC / PKCS#7 的内部实现正确性。
+
+    包括 FIPS-197 附录 C.3 向量、密钥扩展轮数与轮密钥、S-box/逆 S-box、
+    填充与去填充的边界、CBC 对齐检查，以及 EVP_BytesToKey 的 MD5 展开。
+    """
 
     def test_fips197_aes256_vector(self):
         # FIPS-197 附录 C.3 的 AES-256 测试向量
@@ -338,7 +363,7 @@ class TestAesPrimitives(unittest.TestCase):
 
 
 class TestStandardLibraryOnly(unittest.TestCase):
-    """零运行时依赖：模块只能 import 标准库。"""
+    """零运行时依赖：模块的顶层 import 只能来自标准库或包内 ``core``。"""
 
     def test_no_third_party_imports(self):
         tree = ast.parse(inspect.getsource(_aes))
@@ -356,7 +381,11 @@ class TestStandardLibraryOnly(unittest.TestCase):
 
 @unittest.skipUnless(_HAVE_PYCRYPTODOME, "未安装 pycryptodome，跳过交叉验证")
 class TestPycryptodomeCompat(unittest.TestCase):
-    """与 pycryptodome（独立实现）互相验证。"""
+    """与 pycryptodome（独立实现）互相验证。
+
+    对比 EVP_BytesToKey 的 MD5 派生结果，并双向验证已知样本与随机明文的
+    AES-CBC 加解密；未安装 pycryptodome 时整个类跳过。
+    """
 
     @staticmethod
     def _evp_md5(passphrase: bytes, salt: bytes) -> tuple[bytes, bytes]:

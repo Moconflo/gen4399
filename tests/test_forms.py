@@ -1,4 +1,9 @@
-"""gen4399.forms 单元测试（纯本地，不联网）。"""
+"""``gen4399.forms`` 单元测试（纯本地，不联网）。
+
+覆盖 web/unified 两套表单定义与提交地址、真实姓名/身份证/QQ 校验、
+``check_registration_form`` 的聚合结果与 unified 警告、``RegistrationProfile``
+的校验/打码，以及 ``build_registration_fields`` 的字段映射与显式值覆盖。
+"""
 
 import unittest
 

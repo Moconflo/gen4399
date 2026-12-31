@@ -1,4 +1,10 @@
-"""gen4399._des 的单元测试：真实 JS 向量 + pycryptodome 交叉验证。"""
+"""``gen4399._des`` 的单元测试：真实 JS 向量与 pycryptodome 交叉验证。
+
+覆盖 ``encode_4399`` 对 4399 页面 ``action.js`` 中固定向量的复刻、输出格式与
+空值、Unicode 的 percent-encoding、不同 key 长度（≤8 字节按 DES 补 NUL，
+9~24 字节按 3DES 截断/补 NUL）、DES 原语的 FIPS 向量、参数与类型错误、
+源码只依赖标准库，以及安装 pycryptodome 时的独立实现交叉验证（缺失则跳过）。
+"""
 
 import ast
 import pathlib
@@ -13,7 +19,7 @@ try:
 except ImportError:  # pragma: no cover - 环境缺 pycryptodome
     _HAS_CRYPTO = False
 
-#: 从 4399 站点 action.js 的 encode_4399 提取的真实向量（node 执行得到）
+#: 从 4399 站点 action.js 的 encode_4399 提取的真实向量（用 JS 运行时执行得到）
 JS_VECTORS = (
     ("Abc123456", "5c43e3", "0xfc88a0c93a204a36f741ec06e0e7db05"),
     ("zZ9aBcDe", "a0d178", "0x6dafb1f30c98ac2d"),
@@ -62,7 +68,7 @@ class TestEncode4399Vectors(unittest.TestCase):
         self.assertEqual(len(result), 2 + 24 * 2)
 
     def test_key_lengths(self):
-        # 8 字符 = DES；16/24 字符 = 3DES；6 字符 = 补 NUL 的 DES
+        # ≤8 字节按 DES（不足补 NUL）；9~24 字节按 3DES（截断/补 NUL 到 24 字节）
         for key in ("abcdef", "12345678", "0123456789abcdef",
                     "0123456789abcdef01234567"):
             with self.subTest(key=key):

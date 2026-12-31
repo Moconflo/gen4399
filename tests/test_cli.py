@@ -1,4 +1,10 @@
-"""gen4399.cli 单元测试：全部走本地逻辑或打桩，不联网。"""
+"""``gen4399.cli`` 单元测试：全部走本地逻辑或打桩，不联网。
+
+覆盖 legacy 与子命令两套入口的参数解析、生成/校验/表单/身份文件/JSON 输出、
+账号与本地规则查询、``submit`` 调用即提交（没有 ``--yes`` / ``--dry-run``）
+与退出码、重试参数校验、身份文件默认读取当前目录 ``sfz.txt`` 的回退，以及
+generate/check/account/form/prepare/profile/rules/version/submit 等子命令。
+"""
 
 import contextlib
 import io
@@ -154,6 +160,7 @@ class TestFormCommands(unittest.TestCase):
         self.assertNotIn(VALID_ID, out)
         self.assertNotIn("Abc123456", out)
         self.assertNotIn("123456789", out)
+        self.assertNotIn("张三", out)
         self.assertIn("--show-pii", err)
 
     def test_build_form_show_pii(self):
@@ -588,9 +595,9 @@ class TestSubcommands(unittest.TestCase):
 
 def _submit_result(**kwargs):
     base = dict(
-        ok=False,
-        kind="dry_run",
-        message="dry-run：未发送 POST",
+        ok=True,
+        kind="success",
+        message="注册成功",
         username="abc12345",
         path="unified",
         app_id="u4399",
@@ -598,7 +605,6 @@ def _submit_result(**kwargs):
         encrypted_fields=("password", "passwordveri", "realname", "idcard"),
         login_cookies=(),
         field_names=("username", "password"),
-        dry_run=True,
     )
     base.update(kwargs)
     return SubmitResult(**base)
@@ -609,16 +615,26 @@ class TestSubmitParser(unittest.TestCase):
         args = cli.build_subcommand_parser().parse_args(["submit"])
         self.assertTrue(args.submit)
         self.assertEqual(args.form_path, "unified")
-        self.assertFalse(args.yes)
+        self.assertFalse(hasattr(args, "dry_run"))
+        self.assertFalse(hasattr(args, "yes"))
         self.assertIsNone(args.app_id)
         self.assertEqual(args.level, 4)
 
     def test_legacy_flags(self):
-        args = cli.build_parser().parse_args(["--submit", "--yes"])
+        args = cli.build_parser().parse_args(["--submit"])
         self.assertTrue(args.submit)
-        self.assertTrue(args.yes)
+        self.assertFalse(hasattr(args, "dry_run"))
+        self.assertFalse(hasattr(args, "yes"))
         self.assertEqual(args.level, 4)
         self.assertIsNone(args.app_id)
+
+    def test_removed_yes_and_dry_run_are_rejected(self):
+        for flag in ("--yes", "--dry-run"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(SystemExit) as ctx:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        cli.build_subcommand_parser().parse_args(["submit", flag])
+                self.assertEqual(ctx.exception.code, 2)
 
     def test_help(self):
         with self.assertRaises(SystemExit) as ctx:
@@ -643,39 +659,31 @@ class TestSubmitCommand(unittest.TestCase):
     def _identity_args(self):
         return ["--realname", "张三", "--idcard", VALID_ID]
 
-    def test_default_is_dry_run(self):
+    def test_submits_immediately_without_yes(self):
         code, out, err = run(["submit", "--offline", *self._identity_args()])
         self.assertEqual(code, 0)
         self.submit.assert_called_once()
-        self.assertTrue(self.submit.call_args.kwargs["dry_run"])
-        self.assertIn("DRY-RUN", out)
-        self.assertIn("DRY-RUN", err)
-        self.prepare.assert_called_once()
-
-    def test_yes_really_submits(self):
-        code, out, err = run(
-            ["submit", "--offline", "--yes", *self._identity_args()]
-        )
-        self.assertEqual(code, 0)
-        self.assertFalse(self.submit.call_args.kwargs["dry_run"])
+        self.assertNotIn("dry_run", self.submit.call_args.kwargs)
         self.assertIn("警告", err)
+        self.assertIn("OK: 注册成功", out)
+        self.prepare.assert_called_once()
 
     def test_success(self):
         self.submit.return_value = _submit_result(
-            ok=True, kind="success", message="注册成功", dry_run=False
+            ok=True, kind="success", message="注册成功"
         )
         code, out, _ = run(
-            ["submit", "--offline", "--yes", *self._identity_args()]
+            ["submit", "--offline", *self._identity_args()]
         )
         self.assertEqual(code, 0)
         self.assertIn("OK: 注册成功", out)
 
     def test_rejected_exit_1(self):
         self.submit.return_value = _submit_result(
-            ok=False, kind="rejected", message="用户名已被注册", dry_run=False
+            ok=False, kind="rejected", message="用户名已被注册"
         )
         code, out, _ = run(
-            ["submit", "--offline", "--yes", *self._identity_args()]
+            ["submit", "--offline", *self._identity_args()]
         )
         self.assertEqual(code, 1)
         self.assertIn("FAIL[rejected]", out)
@@ -684,10 +692,10 @@ class TestSubmitCommand(unittest.TestCase):
     def test_show_pii_prints_password_after_success(self):
         self.prepare.return_value = mock.Mock(password="SecretPass123")
         self.submit.return_value = _submit_result(
-            ok=True, kind="success", message="注册成功", dry_run=False
+            ok=True, kind="success", message="注册成功"
         )
         code, out, _ = run(
-            ["submit", "--offline", "--yes", "--show-pii",
+            ["submit", "--offline", "--show-pii",
              *self._identity_args()]
         )
         self.assertEqual(code, 0)
@@ -697,20 +705,20 @@ class TestSubmitCommand(unittest.TestCase):
     def test_password_hidden_without_show_pii(self):
         self.prepare.return_value = mock.Mock(password="SecretPass123")
         self.submit.return_value = _submit_result(
-            ok=True, kind="success", message="注册成功", dry_run=False
+            ok=True, kind="success", message="注册成功"
         )
         code, out, _ = run(
-            ["submit", "--offline", "--yes", *self._identity_args()]
+            ["submit", "--offline", *self._identity_args()]
         )
         self.assertEqual(code, 0)
         self.assertNotIn("SecretPass123", out)
 
     def test_unknown_exit_1(self):
         self.submit.return_value = _submit_result(
-            ok=False, kind="unknown", message="无法确定", dry_run=False
+            ok=False, kind="unknown", message="无法确定"
         )
         code, out, _ = run(
-            ["submit", "--offline", "--yes", *self._identity_args()]
+            ["submit", "--offline", *self._identity_args()]
         )
         self.assertEqual(code, 1)
         self.assertIn("FAIL[unknown]", out)
@@ -718,7 +726,7 @@ class TestSubmitCommand(unittest.TestCase):
     def test_remote_error_exit_2(self):
         self.submit.side_effect = RemoteError("网络错误")
         code, _, err = run(
-            ["submit", "--offline", "--yes", *self._identity_args()]
+            ["submit", "--offline", *self._identity_args()]
         )
         self.assertEqual(code, 2)
         self.assertIn("错误", err)
@@ -747,10 +755,10 @@ class TestSubmitCommand(unittest.TestCase):
 
     def test_legacy_submit(self):
         self.submit.return_value = _submit_result(
-            ok=True, kind="success", message="注册成功", dry_run=False
+            ok=True, kind="success", message="注册成功"
         )
         code, out, _ = run([
-            "--submit", "--offline", "--yes", "--form-path", "unified",
+            "--submit", "--offline", "--form-path", "unified",
             *self._identity_args(),
         ])
         self.assertEqual(code, 0)
@@ -762,32 +770,25 @@ class TestSubmitCommand(unittest.TestCase):
             ["--submit", "--offline", *self._identity_args()]
         )
         self.assertEqual(code, 0)
-        self.assertIn("DRY-RUN", out)
+        self.assertIn("警告", err)
         self.assertEqual(
             self.prepare.call_args.kwargs["path"], "web"
         )
         self.submit.assert_called_once()
-        self.assertTrue(self.submit.call_args.kwargs["dry_run"])
+        self.assertNotIn("dry_run", self.submit.call_args.kwargs)
+        self.assertIn("OK", out)
 
     def test_subcommand_web_path(self):
-        code, out, _ = run([
+        code, out, err = run([
             "submit", "--offline", "--form-path", "web",
             *self._identity_args(),
         ])
         self.assertEqual(code, 0)
-        self.assertIn("DRY-RUN", out)
+        self.assertIn("警告", err)
         self.assertEqual(
             self.prepare.call_args.kwargs["path"], "web"
         )
-
-    def test_subcommand_web_path_yes(self):
-        code, _, err = run([
-            "submit", "--offline", "--form-path", "web", "--yes",
-            *self._identity_args(),
-        ])
-        self.assertEqual(code, 0)
-        self.assertFalse(self.submit.call_args.kwargs["dry_run"])
-        self.assertIn("警告", err)
+        self.assertIn("OK", out)
 
     def test_json_output(self):
         code, out, _ = run(
@@ -795,10 +796,10 @@ class TestSubmitCommand(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         data = json.loads(out)
-        self.assertEqual(data["kind"], "dry_run")
+        self.assertEqual(data["kind"], "success")
         self.assertNotIn("password", data)
 
-    def test_dry_run_does_not_print_pii(self):
+    def test_output_does_not_print_pii(self):
         code, out, _ = run(["submit", "--offline", *self._identity_args()])
         self.assertEqual(code, 0)
         self.assertNotIn(VALID_ID, out)
@@ -815,7 +816,7 @@ class TestSubmitCommand(unittest.TestCase):
             self.assertTrue(path.exists())
             self.assertIn("submit.json", err)
             data = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(data["kind"], "dry_run")
+            self.assertEqual(data["kind"], "success")
 
     def test_batch_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -853,7 +854,7 @@ class TestDefaultProfileFile(unittest.TestCase):
         self.assertEqual(code, 0)
         data = json.loads(out)
         self.assertEqual(len(data), 1)
-        self.assertEqual(data[0]["realname"], "张三")
+        self.assertEqual(data[0]["realname"], "张*")
         self.assertNotIn(VALID_ID, out)
 
     def test_missing_default_errors(self):
@@ -875,7 +876,7 @@ class TestDefaultProfileFile(unittest.TestCase):
             "--profile-file", str(other),
         ])
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)[0]["realname"], "李四")
+        self.assertEqual(json.loads(out)[0]["realname"], "李*")
 
     def test_realname_idcard_wins_over_default(self):
         self._write("张三|" + VALID_ID + "\n")
@@ -884,7 +885,7 @@ class TestDefaultProfileFile(unittest.TestCase):
             "--realname", "李四", "--idcard", "11010119900101004X",
         ])
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)[0]["realname"], "李四")
+        self.assertEqual(json.loads(out)[0]["realname"], "李*")
 
     def test_profile_check_uses_default(self):
         self._write("张三|" + VALID_ID + "\n")
@@ -905,7 +906,7 @@ class TestDefaultProfileFile(unittest.TestCase):
         )
         code, out, err = run(["--prepare", "--offline", "--json"])
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)[0]["realname"], "张三")
+        self.assertEqual(json.loads(out)[0]["realname"], "张*")
         self.assertIn("GB18030", err)
 
     def test_explicit_gbk_file_falls_back(self):
@@ -915,7 +916,7 @@ class TestDefaultProfileFile(unittest.TestCase):
             "--prepare", "--offline", "--json", "--profile-file", str(path),
         ])
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)[0]["realname"], "李四")
+        self.assertEqual(json.loads(out)[0]["realname"], "李*")
 
     def test_submit_uses_default_sfz_txt(self):
         self._write("张三|" + VALID_ID + "\n")
@@ -924,7 +925,7 @@ class TestDefaultProfileFile(unittest.TestCase):
         ) as submit:
             code, out, _ = run(["submit", "--offline", "--form-path", "web"])
         self.assertEqual(code, 0)
-        self.assertIn("DRY-RUN", out)
+        self.assertIn("OK", out)
         bundle = submit.call_args.args[0]
         self.assertEqual(bundle.realname, "张三")
 

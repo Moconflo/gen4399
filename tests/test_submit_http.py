@@ -1,7 +1,10 @@
-"""gen4399.remote._http 的 POST 会话与注册表单解析单元测试（不联网）。
+"""``gen4399.remote._http`` 的 GET/POST 会话、Cookie 与注册表单解析单元测试。
 
 用假的 opener 替换 ``urllib.request.build_opener``，但依然走真实的
 ``HTTPCookieProcessor`` + ``CookieJar``，因此 Cookie 行为与生产路径一致。
+覆盖 GET 的浏览器头/重试/超时/错误映射/响应体上限、POST 的编码与永不重试、
+Cookie 的保存与回传、``HTTPError`` 的 ``Retry-After``、总时限、注册表单的
+属性解析与 URL 归一化，以及表单 POST 的 Content-Type。
 """
 
 import dataclasses

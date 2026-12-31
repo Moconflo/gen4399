@@ -1,8 +1,11 @@
-"""make_account.py 全链路集成测试：真实 prepare/submit 代码 + 假 4399 传输。
+"""``make_account.py`` 全链路集成测试：真实 prepare/submit 代码 + 假 4399 传输。
 
-不打桩 prepare_registration / submit_registration，而是替换传输层
+不打桩 ``prepare_registration`` / ``submit_registration``，而是替换传输层
 ``gen4399.submit._http.RemoteSession``：脚本、表单组装、加密、结果判定、
-accounts.json 落盘都走真实实现，但不联网、不创建真实账号。
+``accounts.json`` 落盘都走真实实现，但不联网、不创建真实账号。脚本调用即
+提交，没有 dry-run / ``--yes``；覆盖 unified 与 web 成功流程、被拒不落盘、
+限流不落盘、unknown 落盘，以及 ``--diagnose`` 无 ``--yes`` 直接提交并保存脱敏
+响应、自定义文件名和风控页识别。
 """
 
 import contextlib
@@ -99,7 +102,7 @@ class MakeAccountE2E(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_unified_full_flow_saves_account(self):
-        code, out, _ = run(["--yes", "--offline", "--json"])
+        code, out, _ = run(["--offline", "--json"])
         self.assertEqual(code, 0)
         data = json.loads(out)
         self.assertEqual(data["result"]["kind"], "success")
@@ -121,9 +124,11 @@ class MakeAccountE2E(unittest.TestCase):
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0]["kind"], "success")
         self.assertEqual(saved[0]["username"], data["username"])
+        self.assertEqual(saved[0]["password"], data["password"])
+        self.assertTrue(data["password"])
 
     def test_web_full_flow_saves_account(self):
-        code, out, _ = run(["--yes", "--offline", "--form-path", "web", "--json"])
+        code, out, _ = run(["--offline", "--form-path", "web", "--json"])
         self.assertEqual(code, 0)
         data = json.loads(out)
         self.assertEqual(data["result"]["kind"], "success")
@@ -145,7 +150,7 @@ class MakeAccountE2E(unittest.TestCase):
             "<html><head><title>4399提示</title></head>"
             "<body>系统繁忙</body></html>"
         )
-        code, _, err = run(["--yes", "--offline", "--json", "--diagnose"])
+        code, _, err = run(["--offline", "--json", "--diagnose"])
         self.assertEqual(code, 1)
         self.assertIn("系统繁忙", err)
         files = list(Path(".").glob("registration-response-*.html"))
@@ -169,7 +174,7 @@ class MakeAccountE2E(unittest.TestCase):
             "<html><head><title>4399提示</title></head>"
             "<body>操作频繁，请稍后再试</body></html>"
         )
-        code, _, err = run(["--yes", "--offline", "--json", "--diagnose"])
+        code, _, err = run(["--offline", "--json", "--diagnose"])
         self.assertEqual(code, 1)
         self.assertIn("操作频繁", err)
         self.assertIn("频率限制", err)
@@ -182,29 +187,33 @@ class MakeAccountE2E(unittest.TestCase):
             "</script></head><body id=\"info_page\"><h2>4399提示</h2>"
             "</body></html>"
         )
-        code, _, err = run(["--yes", "--offline", "--diagnose"])
+        code, _, err = run(["--offline", "--diagnose"])
         self.assertEqual(code, 1)
         self.assertIn("风控/JS 验证提示页", err)
 
     def test_diagnose_custom_response_file(self):
         code, _, err = run([
-            "--yes", "--offline", "--diagnose", "--response-file", "resp.html",
+            "--offline", "--diagnose", "--response-file", "resp.html",
         ])
         self.assertEqual(code, 0)
         self.assertIn("resp.html", err)
         self.assertTrue(Path("resp.html").exists())
 
-    def test_diagnose_dry_run_has_no_response(self):
-        code, _, err = run(["--diagnose"])
+    def test_diagnose_without_yes_captures_response(self):
+        code, _, err = run(["--offline", "--diagnose"])
         self.assertEqual(code, 0)
-        self.assertIn("dry-run 未发送注册 POST", err)
-        self.assertEqual(list(Path(".").glob("registration-response-*.html")), [])
+        self.assertIn("原始响应", err)
+        self.assertNotIn("没有捕获到", err)
+        self.assertNotIn("dry-run", err)
+        self.assertTrue(FakeSession.last_post)
+        files = list(Path(".").glob("registration-response-*.html"))
+        self.assertEqual(len(files), 1)
 
     def test_full_flow_rejected_does_not_save(self):
         FakeSession.unified_post_body = (
             '<div id="Msg" class="login_hor login_err_tip">用户名已被注册</div>'
         )
-        code, out, _ = run(["--yes", "--offline", "--json"])
+        code, out, _ = run(["--offline", "--json"])
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["result"]["kind"], "rejected")
         self.assertFalse(Path("accounts.json").exists())

@@ -1,4 +1,4 @@
-"""支持 ``python -m gen4399``。"""
+"""``python -m gen4399`` 的包入口：转发到 :func:`gen4399.cli.main`。"""
 
 from .cli import main
 

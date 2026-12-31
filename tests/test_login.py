@@ -1,4 +1,9 @@
-"""gen4399.login：登录接口的离线测试。"""
+"""``gen4399.login`` 登录接口的离线测试。
+
+打桩 ``gen4399.login._http.RemoteSession``：覆盖带加密密码的 POST 与 Cookie
+名提取、密码错误/需要验证码/未知响应三种判定、``LoginResult`` 的布尔值与
+脱敏 repr、``to_dict``、空参数校验，以及传入 ``transport`` 时复用其会话。
+"""
 
 import importlib
 import unittest

@@ -1,6 +1,6 @@
 """注册编排：把库的各模块串起来，准备一套「可以直接去网页填」的注册数据。
 
-本模块**只做准备**，不提交注册请求：
+本模块只做准备，不提交注册请求：
 
 1. 校验身份信息（姓名 / 身份证 / QQ）
 2. 生成或校验用户名（可选调用官方 isExist.do 查重）
@@ -8,9 +8,8 @@
 4. 按 4399 真实规则整表校验
 5. 组装成页面字段清单 + 注册页地址
 
-2.1.0 起提供 :func:`gen4399.submit_registration` 做真实提交（2.2.0 起支持
-``web`` / ``unified`` 两条路径），但 :func:`prepare_registration` 本身仍然
-不会自动提交；提交必须由调用方显式触发。
+真实提交由 :func:`gen4399.submit_registration` 显式完成（``web`` / ``unified``
+两条路径均支持）；:func:`prepare_registration` 不会自动调用它。
 """
 
 from __future__ import annotations
@@ -53,6 +52,18 @@ class RegistrationError(Gen4399Error):
     """准备注册数据失败（用户名不可用、表单校验不通过等）。"""
 
 
+def _mask_realname(realname: str) -> str:
+    """姓名打码：保留首字，其余替换为 ``*``。"""
+    return realname[:1] + "*" * max(0, len(realname) - 1)
+
+
+def _mask_qq(qq: str | None) -> str | None:
+    """QQ 打码：保留前 2 位；``None`` 原样返回。"""
+    if qq is None:
+        return None
+    return qq[:2] + "*" * max(0, len(qq) - 2)
+
+
 @dataclass(frozen=True, repr=False)
 class RegistrationBundle:
     """一套准备好的注册数据。
@@ -70,8 +81,8 @@ class RegistrationBundle:
         warnings: 提示信息。
 
     Note:
-        ``fields`` 是 ``MappingProxyType``，不可修改；``repr()`` 会把密码与
-        身份证号打码，可安全写日志。
+        ``fields`` 是 ``MappingProxyType``，不可修改。``repr()`` 把密码、身份证、
+        姓名与 QQ 打码，``username`` 仍以明文出现；写日志前请按需要再脱敏。
     """
 
     path: str
@@ -91,8 +102,9 @@ class RegistrationBundle:
         return (
             f"RegistrationBundle(path={self.path!r}, url={self.url!r}, "
             f"username={self.username!r}, password='***', "
-            f"realname={self.realname!r}, idcard={self.masked_idcard()!r}, "
-            f"qq={self.qq!r}, username_available={self.username_available!r})"
+            f"realname={_mask_realname(self.realname)!r}, "
+            f"idcard={self.masked_idcard()!r}, qq={_mask_qq(self.qq)!r}, "
+            f"username_available={self.username_available!r})"
         )
 
     def __hash__(self) -> int:
@@ -115,7 +127,13 @@ class RegistrationBundle:
         return RegistrationProfile(self.realname, self.idcard, self.qq).masked_idcard()
 
     def masked_fields(self) -> dict[str, str]:
-        """打码后的字段清单（身份证、密码、QQ），可安全贴到日志/聊天里。"""
+        """打码后的字段清单。
+
+        对字段名 ``sfz`` / ``idcard``（身份证）、``login_password`` /
+        ``password`` / ``relogin_pwd`` / ``passwordveri``（密码）、
+        ``true_name`` / ``realname``（姓名）、``qq`` / ``email``（QQ）打码；
+        ``login_name`` / ``username`` 仍为明文，贴日志前需另行处理。
+        """
         out = dict(self.fields)
         for key in ("sfz", "idcard"):
             if key in out:
@@ -123,6 +141,9 @@ class RegistrationBundle:
         for key in ("login_password", "password", "relogin_pwd", "passwordveri"):
             if key in out:
                 out[key] = "*" * len(out[key])
+        for key in ("true_name", "realname"):
+            if key in out:
+                out[key] = _mask_realname(out[key])
         for key in ("qq", "email"):
             value = out.get(key)
             if value:
@@ -133,7 +154,8 @@ class RegistrationBundle:
         """转成可 JSON 序列化的字典。
 
         Args:
-            include_secrets: 为 False 时密码/身份证/QQ 用打码值。
+            include_secrets: 为 False 时对 ``password``、``idcard``、``realname``、
+                ``qq`` 以及 ``fields`` 里的敏感字段打码；``username`` 不打码。
         """
         fields = dict(
             self.fields if include_secrets else self.masked_fields()
@@ -143,9 +165,9 @@ class RegistrationBundle:
             "url": self.url,
             "username": self.username,
             "password": self.password if include_secrets else "*" * len(self.password),
-            "realname": self.realname,
+            "realname": self.realname if include_secrets else _mask_realname(self.realname),
             "idcard": self.idcard if include_secrets else self.masked_idcard(),
-            "qq": self.qq,
+            "qq": self.qq if include_secrets else _mask_qq(self.qq),
             "fields": fields,
             "username_available": self.username_available,
             "warnings": list(self.warnings),
@@ -158,7 +180,16 @@ class RegistrationBundle:
         show_pii: bool = False,
         mode: int = 0o600,
     ) -> None:
-        """把 bundle 写成 JSON 文件（默认打码，权限 0600）。"""
+        """把 bundle 写成 JSON 文件。
+
+        Args:
+            path: 输出文件路径。
+            show_pii: 为 ``True`` 时把完整密码/身份证/姓名/QQ 写入文件；默认
+                ``False``，按 :meth:`to_dict` 打码后的内容写入（用户名仍是
+                明文）。
+            mode: 写入后尝试设置的 POSIX 权限，默认 ``0600``；设置失败会
+                静默忽略（例如非 POSIX 平台）。
+        """
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(
                 self.to_dict(include_secrets=show_pii),
@@ -175,10 +206,11 @@ class RegistrationBundle:
         """渲染成可读的填表清单。
 
         Args:
-            show_pii: 是否显示完整身份证号与密码（默认打码）。
+            show_pii: 为 ``True`` 时显示完整身份证号、密码、姓名与 QQ；默认
+                ``False``，使用 :meth:`masked_fields`，用户名仍是明文。
 
         Returns:
-            多行文本。
+            多行文本，包含表单标题、注册页地址、字段表和提示。
         """
         form = get_form(self.path)
         labels = {f.name: f.label for f in form.fields}
@@ -197,8 +229,8 @@ class RegistrationBundle:
                 lines.append(f"# 提示: {w}")
         lines.append("")
         lines.append(
-            "# 手动填表，或调用 submit_registration(dry_run=False) / "
-            "`python -m gen4399 submit --yes` 提交"
+            "# 手动填表，或调用 submit_registration() / "
+            "`python -m gen4399 submit` 提交"
         )
         lines.append("# 仅限本人真实身份；提交前请确认遵守 4399 用户协议")
         return "\n".join(lines)
@@ -233,20 +265,29 @@ def prepare_registration(
         username_length: 自动生成用户名时的长度，默认 12。
         password_length: 密码长度，默认 16。
         prefix / suffix: 自动生成用户名时的固定前后缀，计入
-            ``username_length``（必填 6~20，且至少留 1 位随机）。
-        verify_username: 是否调用官方 ``isExist.do`` 确认用户名可用。
+            ``username_length``；长度须为 6~20，且扣除前后缀后至少留
+            1 位随机部分。
+        verify_username: 是否调用官方 ``isExist.do`` 确认用户名可用；
+            为 ``False`` 时只在本地生成，``bundle.username_available``
+            为 ``None``。
         app_id: 业务方 appId。
         timeout: 查重请求超时（秒）。
+        retry_delay: 自动生成并查重时，名字不可用后换下一个前的等待（秒）。
+        retry_policy: 单次 HTTP 请求的重试策略，传给查重接口。
+        transport: 传输选项（代理 / 超时 / 随机 UA 等）。
 
     Returns:
-        :class:`RegistrationBundle`。
+        :class:`RegistrationBundle`；``username_available`` 为 ``True``
+        表示用户名已通过服务端查询，``None`` 表示未查重。
 
     Raises:
+        TypeError: ``profile`` 类型错误，或其它参数类型错误。
         InvalidProfileError: 身份信息不合规。
-        RegistrationError: 用户名不可用，或整表校验不通过。
+        InvalidLengthError: 用户名 / 密码长度或前后缀占位不合法。
+        InvalidPrefixError / InvalidSuffixError: 前后缀含非字母数字字符。
         ValueError: ``path`` 未知，或同时指定了 ``username`` 与前后缀。
+        RegistrationError: 指定用户名不可用，或整表校验不通过。
         RemoteError: ``verify_username=True`` 时查重失败。
-        ValueError: ``path`` 未知。
 
     Examples:
         >>> from gen4399 import RegistrationProfile, prepare_registration

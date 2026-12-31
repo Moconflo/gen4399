@@ -8,6 +8,13 @@
     GET  /user/?_c=reg&_a=verifyCode   # 校验 → {"state": true}
     POST /user/?_c=reg + chk_code      # 带验证码重提交
 
+以上是示意：实际请求还会带 ``jsoncallback``、时间戳等参数。覆盖一轮/两轮成功、
+默认轮数用尽、入参轮数生效、每轮校验通过但重提交仍要求验证码、空识别码跳过
+verifyCode、verifyCode 返回非 JSONP、识别回调拿到原始 PNG 字节、识别结果去
+空白、``None`` 视为空串、每次 POST 都触发 ``on_response``、空图报
+``RemoteParseError``，以及响应边界与入参校验。``submit_registration`` 调用即
+提交（没有 dry-run 模式），不联网、不建号。
+
 本文件用「按 URL 前缀路由」的假会话替换
 ``gen4399.submit._http.RemoteSession``：``get()`` 按前缀返回不同的
 ``HttpResponse``，``post()`` 按调用次数消费预设响应序列。这样既能覆盖
@@ -564,20 +571,6 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertIn('"state": true', seen[1].body)
         self.assertTrue(result.ok)
 
-    def test_dry_run_skips_captcha(self):
-        """dry-run 不提交、不拉验证码、不调用识别回调。"""
-        solver = RecordingSolver()
-        result = submit_registration(
-            self.bundle, dry_run=True, captcha=solver
-        )
-
-        self.assertEqual(result.kind, "dry_run")
-        self.assertEqual(result.captcha_attempts, 0)
-        self.assertEqual(result.endpoint, WEB_REG_API)
-        self.assertEqual(self.session.post_calls, [])
-        self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 0)
-        self.assertEqual(solver.images, [])
-
     def test_captcha_body_fallback_when_raw_empty(self):
         """响应没有 raw 字节时回落到 body（UTF-8 编码）。"""
         self.route(
@@ -644,7 +637,7 @@ class TestWebResponseEdges(WebCaptchaTestBase):
             static(make_response('gen4399cu_bad({"state": )')),
         )
         with self.assertRaises(RemoteParseError) as ctx:
-            submit_registration(self.bundle, dry_run=True)
+            submit_registration(self.bundle)
         self.assertIn("checkUser 响应无法解析", str(ctx.exception))
         self.assertIn("JSONP 内容不是合法 JSON", str(ctx.exception))
 
@@ -654,7 +647,7 @@ class TestWebResponseEdges(WebCaptchaTestBase):
             static(make_response("gen4399cu_bad([1, 2])")),
         )
         with self.assertRaises(RemoteParseError) as ctx:
-            submit_registration(self.bundle, dry_run=True)
+            submit_registration(self.bundle)
         self.assertIn("JSONP 内容不是对象", str(ctx.exception))
 
 
@@ -667,7 +660,6 @@ class TestCaptchaArguments(WebCaptchaTestBase):
                 with self.assertRaises(ValueError):
                     submit_registration(
                         self.bundle,
-                        dry_run=True,
                         captcha_attempts=bad,  # type: ignore[arg-type]
                     )
         self.assertEqual(RoutedFakeSession.instances, [])
@@ -678,17 +670,19 @@ class TestCaptchaArguments(WebCaptchaTestBase):
                 with self.assertRaises(TypeError):
                     submit_registration(
                         self.bundle,
-                        dry_run=True,
                         captcha=bad,  # type: ignore[arg-type]
                     )
         self.assertEqual(RoutedFakeSession.instances, [])
 
     def test_none_captcha_is_allowed(self):
+        """``captcha=None`` 合法：调用仍会提交，遇到验证码时停在 kind=captcha。"""
         result = submit_registration(
-            self.bundle, dry_run=True, captcha=None, captcha_attempts=1
+            self.bundle, captcha=None, captcha_attempts=1
         )
-        self.assertEqual(result.kind, "dry_run")
+        self.assertEqual(result.kind, "captcha")
         self.assertEqual(result.captcha_attempts, 0)
+        self.assertEqual(len(self.session.post_calls), 1)
+        self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 0)
 
     def test_callable_object_solver_accepted(self):
         """captcha 支持可调用对象（类实例），不要求是函数。"""
@@ -702,7 +696,7 @@ class TestCaptchaArguments(WebCaptchaTestBase):
 
 
 class TestHttpResponseBinary(unittest.TestCase):
-    """HttpResponse.raw / is_binary：web 图形验证码依赖这两个新增能力。"""
+    """``HttpResponse.raw`` / ``is_binary``：web 图形验证码依赖这两个能力。"""
 
     def test_raw_defaults_to_empty_bytes(self):
         response = _http.HttpResponse(

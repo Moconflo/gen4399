@@ -3,16 +3,14 @@
 覆盖两条注册路径：
 
 * ``web``     —— https://web.4399.com/user/reg.php 的「用户名注册」
-                 （不需要手机号，推荐）
-* ``unified`` —— ptlogin 统一注册面板（regFrame.do / register.do），
-                 手机端与弹窗走的路径
+                 （表单中没有手机号字段）
+* ``unified`` —— ptlogin 统一注册（regFrame.do 取表单、register.do 提交）
 
-字段来自对上述页面源码的逐字段解析；校验规则复刻 4399 前端
-``validation.js`` 中的 ``CheakPWD`` / ``CheakUsername`` / ``CheckRealname`` /
-``__checkIdcard``。
+字段定义与页面表单对应，校验规则复刻 4399 前端 ``validation.js`` 中的
+``CheakPWD`` / ``CheakUsername`` / ``CheckRealname`` / ``__checkIdcard``。
 
-本模块**只做本地校验**；真实提交在 :func:`gen4399.submit_registration`
-（2.2.0 起 ``web`` / ``unified`` 两条路径均支持）。
+本模块只做本地校验与字段组装；真实提交在
+:func:`gen4399.submit_registration`（``web`` / ``unified`` 两条路径均支持）。
 """
 
 from __future__ import annotations
@@ -22,6 +20,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from .core import validate, validate_username
+# ProfileLoadErrors 是 load_profiles(errors=...) 的类型，这里随公开名字一起再导出
 from .identity import (
     ProfileLoadErrors,
     InvalidProfileError,
@@ -61,8 +60,6 @@ __all__ = [
 
 #: ``FormField.kind`` 的合法取值
 FieldKind = Literal["text", "password", "checkbox", "hidden"]
-
-#: ``load_profiles(errors=...)`` 的合法取值
 
 
 @dataclass(frozen=True)
@@ -192,14 +189,17 @@ def get_form(path: str = "web") -> RegistrationForm:
 def _check_username_for_path(username: str, path: str) -> list[str]:
     """按注册路径校验用户名，返回错误信息列表。
 
-    两条路径最终都执行服务端同样的 6~20 位字母数字规则；``path`` 参数
-    保留是为了以后不同路径规则分叉时不用改调用方。
+    两条路径当前都执行同一套 6~20 位字母数字规则（``validate_username``），
+    ``path`` 暂未参与判断，保留参数是为了以后规则分叉时不必改调用方。
     """
     return [v.message for v in validate_username(username)]
 
 
 def _check_password_for_path(password: str, path: str) -> list[str]:
-    """按注册路径校验密码，返回错误信息列表（当前两条路径规则一致）。"""
+    """按注册路径校验密码，返回错误信息列表。
+
+    两条路径当前规则一致（``validate``），``path`` 暂未参与判断。
+    """
     return [v.message for v in validate(password)]
 
 
@@ -214,8 +214,8 @@ class FormCheckResult:
 
     Attributes:
         path: 校验用的路径标识。
-        ok: 是否全部通过。
-        errors: ``{字段名: [错误信息]}``。
+        ok: 是否全部通过（等价于 ``not errors``）。
+        errors: ``{字段名: [错误信息]}``，只包含有问题的字段。
         warnings: 不阻止提交、但值得注意的提示。
     """
 
@@ -245,19 +245,25 @@ def check_registration_form(
 ) -> FormCheckResult:
     """按 4399 真实规则校验一份注册表单（纯本地，不联网）。
 
+    校验用户名的 6~20 位字母数字、密码的字符类别规则、两次密码是否一致，
+    以及必填的姓名与身份证号；QQ 仅在提供时校验。``unified`` 路径会额外
+    在 ``warnings`` 里提示用户名长度口径差异。
+
     Args:
         username: 用户名。
         password: 密码。
         path: ``"web"``（网页用户名注册）或 ``"unified"``（统一注册）。
-        password_confirm: 确认密码；为 ``None`` 时按与 password 相同处理。
-        realname: 真实姓名。
-        idcard: 身份证号。
+        password_confirm: 确认密码；为 ``None`` 时按与 ``password`` 相同处理
+            （不额外检查确认密码）。
+        realname: 真实姓名（必填，``None`` 会记为错误）。
+        idcard: 身份证号（必填，``None`` 会记为错误）。
         qq: QQ 号（选填）。
         profile: :class:`RegistrationProfile`；提供后，``realname`` /
-            ``idcard`` / ``qq`` 为 ``None`` 的字段会从 profile 取值。
+            ``idcard`` / ``qq`` 为 ``None`` 的字段会从 profile 取值。显式
+            传入的同名字段优先。
 
     Returns:
-        :class:`FormCheckResult`。
+        :class:`FormCheckResult`；``errors`` 只包含有问题的字段。
 
     Raises:
         ValueError: ``path`` 未知。
@@ -326,16 +332,19 @@ def build_registration_fields(
     idcard: str | None = None,
     qq: str | None = None,
 ) -> dict[str, str]:
-    """生成「注册表单填什么」的字段清单（只组装数据，不提交）。
+    """生成「注册表单填什么」的字段清单（只组装数据，不校验也不提交）。
 
-    返回的顺序与页面字段顺序一致，方便照着逐项填。
+    返回字典的键顺序与页面字段顺序一致，方便照着逐项填。未显式传入的
+    文本字段填 ``""``，协议复选框填 ``"on"``，``autoLogin`` / ``fCaptcha``
+    即使界面是复选框也填 ``""``；固定隐藏域按 4399 页面默认值填。
 
     Args:
         username: 用户名。
         password: 密码。
         path: ``"web"`` 或 ``"unified"``。
-        password_confirm: 确认密码；``None`` 时与 password 相同。
-        profile: 身份信息对象；提供后覆盖 realname / idcard / qq 中的 ``None``。
+        password_confirm: 确认密码；``None`` 时与 ``password`` 相同。
+        profile: 身份信息对象；显式传入的 ``realname`` / ``idcard`` / ``qq``
+            优先，未传（为 ``None``）时从 profile 取值。
         realname / idcard / qq: 也可直接传值。
 
     Returns:

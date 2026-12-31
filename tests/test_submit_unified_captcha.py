@@ -2,7 +2,10 @@
 
 服务端在风控判定下会把 ``register.do`` 的响应重渲染成带图形验证码的表单
 （``inputCaptcha`` + ``captcha.do?captchaId=…``，``<div id="Msg">验证码错误``）。
-本文件验证 ``_submit_unified`` 的「取图 → 识别 → 带 fCaptcha 重提交」编排。
+本文件验证 ``_submit_unified`` 的「取图 → 识别 → 带 fCaptcha 重提交」编排，
+覆盖一轮/两轮成功、轮数用尽、空识别码跳过重提交、无 solver 直接判 captcha、
+重提交时采用响应页的新 hidden 值但沿用首次的 AES 密文，以及无验证码的传统
+成功路径。
 """
 
 import unittest

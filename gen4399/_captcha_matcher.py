@@ -3,15 +3,21 @@
 算法（见上游 README/matcher.c）：白底 + 细条纹 + 4 个互相叠压的彩色字形。
 本实现用「包含判定」而不是相关/IoU：
 
-1. 灰度 < 170 记为墨；
-2. 25 个手扣字形模板在 4 个槽位的窗口内滑动，**允许滑出图外**
+1. 逐像素取 **RGB 均值** ``(R+G+B)//3 < 170`` 记为墨（不是 ImageMagick 的加权
+   灰度；两者对彩色字形结果不同，见 :func:`_decode_ppm`）；
+2. 25 个手扣字形模板在 4 个槽位的列窗口内滑动，行方向也允许滑出图外
    （图外的墨像素既不算溢出也不算界内，直接忽略）；
-3. 每个槽位挑「溢出最少」的模板，溢出相同再挑墨量最少的，
-   并要求界内墨 ≥ 模板墨量的 60%。
+3. 每个槽位挑「溢出最少」的模板；溢出相同时取模板占用行数更少的
+   （``len(row_masks)``，即不同 ``dy`` 的行数）；并要求界内墨像素数
+   ``ov`` 不少于该模板数据里的 ``need``（约为模板墨量的 60%）；
+4. 4 个槽位各得 1 个字符拼成结果；某槽位没有任何模板满足条件时该位为 ``?``。
 
-上游对同一批验证码报 100% 正确率；本移植保留同样的常量与判据。
+上游 README 对同一批验证码报 100% 正确率；本移植沿用其常量与判据，但**本
+仓库没有对批量样本复测过准确率**。本模块只适用于 60×30（unified 路径）；
+web 的 150×45 验证码请用 :mod:`gen4399.captcha_web`。
 
-依赖：解码用本机 ImageMagick（``magick`` / ``convert``），只做 JPEG→灰度 PGM。
+依赖：解码用本机 ImageMagick（``magick`` / ``convert``），转成 8 位 RGB PPM
+（必须保留 RGB，理由见 :func:`_decode_ppm`）。
 
 License: MIT, Copyright (c) 2026 _zrs（数据见 _captcha_templates.py）。
 """
@@ -38,6 +44,14 @@ class MatcherError(RuntimeError):
 
 
 def _build_templates():
+    """把 :data:`~gen4399._captcha_templates.TEMPLATES` 展开成匹配用的结构。
+
+    每条变成 ``(字符, need, clo, chi, ((dy, 行掩码), ...))``：墨像素偏移按
+    ``(dy, dx)`` 两两成对，同一 ``dy`` 的 ``dx`` 合并成一行位掩码。
+
+    Returns:
+        长度为 25 的元组列表（每次导入时构建一次，见 ``_TMPL``）。
+    """
     built = []
     for ch, _th, _tw, nink, need, off, clo, chi in TEMPLATES:
         rows: dict[int, int] = {}
@@ -79,7 +93,11 @@ def _decode_ppm(image: bytes) -> bytes:
 
 
 def _ink_rows(image: bytes) -> list[int]:
-    """把图片转成逐行的墨位图（bit x = 列 x）。"""
+    """把图片转成逐行的墨位图（bit x = 列 x）。
+
+    尺寸不是 60×30 时抛 :class:`MatcherError`（图片解码与二值化见
+    :func:`_decode_ppm` 与 :func:`recognize`）。
+    """
     ppm = _decode_ppm(image)
     if not ppm.startswith(b"P6"):
         raise MatcherError("不是 PPM 数据")
@@ -103,7 +121,11 @@ def _ink_rows(image: bytes) -> list[int]:
 
 
 def classify(rows: list[int]) -> str:
-    """对 4 个槽位各挑一个模板，返回 4 个字符。"""
+    """对 4 个槽位各挑一个模板，返回 4 个字符。
+
+    ``rows`` 是 :func:`_ink_rows` 的输出（每行一个 60 位掩码）。某槽位没有
+    候选时该位输出 ``?``；重叠笔画的取舍见模块说明。
+    """
     out = []
     for slot in range(4):
         best_vio = 10 ** 9
@@ -146,9 +168,12 @@ def classify(rows: list[int]) -> str:
 
 
 def recognize(image: bytes) -> str:
-    """识别一张 60×30 的 4399 验证码，返回 4 个字符。
+    """识别一张 60×30 的 4399 验证码（unified 路径的 ``captcha.do``），返回 4 个字符。
+
+    Args:
+        image: 验证码图片原始字节（JPEG/PNG 等，交给 ImageMagick 解码）。
 
     Raises:
-        MatcherError: 解码失败、尺寸不对或没有 ImageMagick。
+        MatcherError: 解码失败、尺寸不是 60×30 或本机没有 ImageMagick。
     """
     return classify(_ink_rows(image))

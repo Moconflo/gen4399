@@ -10,7 +10,7 @@
 口令 ``lzYW5qaXVqa`` 硬编码在 4399 的公开 JS 里，任何人都能看到；
 因此不要把它当成安全存储或安全传输手段，只用于构造符合协议的表单字段。
 
-实现约束：只用标准库（``hashlib`` / ``base64`` / ``secrets``），
+实现约束：只用标准库（``hashlib`` / ``base64`` / ``binascii`` / ``secrets``），
 AES-256 的分组加密与解密由本模块按 FIPS-197 自行实现，不依赖任何第三方库。
 """
 
@@ -317,7 +317,7 @@ def _cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
 
 
 def _normalize_passphrase(passphrase: str | bytes) -> bytes:
-    """把口令统一成 UTF-8 字节；``str`` 与 ``bytes`` 等价。"""
+    """把口令统一成字节：``str`` 按 UTF-8 编码，``bytes`` 原样使用。"""
     if isinstance(passphrase, str):
         return passphrase.encode("utf-8")
     if isinstance(passphrase, bytes):

@@ -1,4 +1,10 @@
-"""提交响应的分类器（``gen4399.submit`` 的内部拆分）。"""
+"""提交响应的分类器（``gen4399.submit`` 的内部拆分）。
+
+unified 路径按 HTML 页面判定（:func:`_classify_response`），web 路径按 JSONP
+载荷判定（:func:`_classify_web_response`）；两条路径的返回值都是
+``(kind, ok, message)``，``kind`` 取值见 :data:`gen4399._submit_types.SubmitKind`。
+另含 JSONP 解析（:func:`_parse_jsonp`）与若干正则常量。
+"""
 
 from __future__ import annotations
 
@@ -31,10 +37,13 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 _SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1>", re.I | re.S)
 
-#: 服务端重渲染表单里的图形验证码 id（``captcha.do?captchaId=…``）
+#: 服务端重渲染表单里的图形验证码 id（``captcha.do?captchaId=…``）。
+#: 本模块不发验证码请求；真正取 id 的是 :mod:`gen4399.submit.unified` 里的
+#: 同名正则，这里保留一份供旧代码引用。
 _CAPTCHA_ID_RE = re.compile(r"captchaId=([A-Za-z0-9]+)")
 
-#: 注册成功后复核账号用的页面（同一会话带 Pauth 等 Cookie 访问）
+#: 注册成功后复核账号用的页面（同一会话带 Pauth 等 Cookie 访问）。
+#: 本模块未使用；对外导出的常量来自 :mod:`gen4399.submit`。
 VERIFY_URL = "https://u.4399.com/"
 
 #: 服务端限流文案（``202`` + 「请稍后再试~」等）
@@ -55,18 +64,21 @@ def _classify_response(
     final_url: str,
     login_cookies: tuple[str, ...],
 ) -> tuple[SubmitKind, bool, str]:
-    """把 POST 响应分类成 ``(kind, ok, message)``（启发式）。
+    """把 unified 路径的 POST 响应分类成 ``(kind, ok, message)``（启发式）。
 
-    判定顺序：成功标记 → 错误文案 → 登录 Cookie → 验证码 → 跳转离开 ptlogin
-    → info_page 空壳页 → unknown。成功标记先于错误文案，是因为真实失败页
-    只含 ``isAutoRegSuccess=false``，而成功页可能出现「注册成功，正在跳转」
-    之类的 ``Msg`` 文案。
+    判定顺序：成功标记（``isAutoRegSuccess=true``）→ ``#Msg`` 错误文案 →
+    新登录 Cookie → 页面出现「验证码」/``captcha`` → 跳转离开 ptlogin →
+    限流文案 → ``info_page`` 空壳页 → ``unknown``（附页面摘要）。
+    成功标记先于错误文案，是因为真实失败页只含 ``isAutoRegSuccess=false``，
+    而成功页可能出现「注册成功，正在跳转」之类的 ``Msg`` 文案。
 
     Note:
-        两条路径的成功响应都已实测：``web`` 是 ``state=true`` + ``Pauth`` 等
-        Cookie；``unified`` 是 ``isAutoRegSuccess(true)`` + ``Pauth``/``Uauth``/
-        ``Xauth`` 等 Cookie。``info_page`` 空壳页是回传了
-        :data:`UNIFIED_DROP_FIELDS` 里的字段导致的（2.4.0 起已按需剔除）。
+        两条路径的成功响应都曾有实测记录（2026-11-08）：``web`` 是
+        ``state=true`` + ``Pauth`` 等 Cookie；``unified`` 是
+        ``isAutoRegSuccess(true)`` + ``Pauth``/``Uauth``/``Xauth`` 等 Cookie。
+        ``info_page`` 空壳页在回传了 :data:`UNIFIED_DROP_FIELDS` 里的字段
+        （或进入实名/风控分支）时出现；提交侧已剔除那些字段，但服务端仍可能
+        返回这种页，此时只能判 ``unknown`` 并让调用方去 u.4399.com 确认。
     """
     if _SUCCESS_RE.search(body):
         return "success", True, "注册成功（页面返回 isAutoRegSuccess=true）"
@@ -120,7 +132,18 @@ def _classify_response(
 
 
 def _parse_jsonp(body: str) -> dict:
-    """解析 ``callback({...})`` 形式的 JSONP 响应。"""
+    """解析 ``callback({...})`` 形式的 JSONP 响应。
+
+    Args:
+        body: 响应文本；首尾空白会被忽略。
+
+    Returns:
+        解析出的字典。
+
+    Raises:
+        RemoteParseError: 不是 ``callback(...)`` 形式、括号内不是合法 JSON，
+            或 JSON 顶层不是对象。
+    """
     match = _JSONP_RE.match(body.strip())
     if match is None:
         raise RemoteParseError("响应不是 JSONP 格式")
@@ -141,7 +164,30 @@ def _classify_web_response(
     final_url: str,
     login_cookies: tuple[str, ...],
 ) -> tuple[SubmitKind, bool, str]:
-    """把 web 路径的 JSONP 响应分类（state/code/msg/validateState）。"""
+    """把 web 路径的 JSONP 响应分类（``state`` / ``code`` / ``msg`` / ``validateState``）。
+
+    判定顺序：
+
+    1. ``state`` 为真 → ``success``；``validateState`` 不是 None / 空 / 2 时在
+       message 里附注「可能需要激活或补充信息」；
+    2. ``code == 200`` → ``captcha``（风控要求图形验证码，需 ``captcha`` 回调）；
+    3. ``code == 360`` → ``captcha``（手机验证码错误，需人工处理，不重试）；
+    4. ``msg``（或 ``message``）匹配限流文案 → ``throttled``；
+    5. 其它有 ``msg`` 的情况 → ``rejected``，message 即服务端文案；
+    6. 出现了新登录 Cookie → ``success``；
+    7. 以上都不是 → ``unknown``（附页面摘要）。
+
+    Args:
+        payload: 已解析的 JSONP 字典。
+        status: HTTP 状态码（当前仅透传，不参与判定）。
+        body: 已脱敏的响应文本（用于摘要）。
+        request_url: 请求地址（当前透传，不参与判定）。
+        final_url: 跟随重定向后的地址（当前透传，不参与判定）。
+        login_cookies: 本次 POST 之后新增的登录 Cookie 名字。
+
+    Returns:
+        ``(kind, ok, message)``。
+    """
     if payload.get("state"):
         validate_state = payload.get("validateState")
         note = ""

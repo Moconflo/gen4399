@@ -1,8 +1,9 @@
 """CLI 图形验证码参数测试：``--captcha-*`` 的解析、透传与退出码。
 
-提交层用 mock 替换（``prepare_registration`` / ``submit_registration``），
-不联网、不建号；另一个用例故意不 mock ``submit_registration``，验证
-``--captcha-attempts 0`` 由库内 ``ValueError`` 触发 CLI 退出码 2。
+大部分用例把 ``prepare_registration`` / ``submit_registration`` 打桩，不联网、
+不建号；一个用例让打桩的 ``submit_registration`` 抛 ``ValueError``，另一个
+用例故意不 mock 提交层，用真实的库内校验验证 ``--captcha-attempts 0/-1``
+会以退出码 2 结束。覆盖子命令 ``submit`` 与 legacy flag 两种入口。
 """
 
 import contextlib
@@ -45,9 +46,9 @@ def run(argv):
 
 def _submit_result(**kwargs):
     base = dict(
-        ok=False,
-        kind="dry_run",
-        message="dry-run：未发送 POST",
+        ok=True,
+        kind="success",
+        message="注册成功",
         username="abc12345",
         path="web",
         app_id="",
@@ -55,7 +56,6 @@ def _submit_result(**kwargs):
         encrypted_fields=("login_password", "relogin_pwd"),
         login_cookies=(),
         field_names=("login_name",),
-        dry_run=True,
     )
     base.update(kwargs)
     return SubmitResult(**base)
@@ -66,7 +66,11 @@ def _identity_args():
 
 
 class TestCaptchaParser(unittest.TestCase):
-    """两种入口（子命令 / legacy flag）都要有同一组 --captcha-* 参数。"""
+    """子命令与 legacy flag 入口都要解析同样的 ``--captcha-*`` 参数。
+
+    本类覆盖 ``--captcha-prompt`` / ``--captcha-cmd`` / ``--captcha-dir`` /
+    ``--captcha-attempts`` 的默认值与显式值，以及 attempts 非整数时的报错。
+    """
 
     def assert_defaults(self, args):
         self.assertFalse(args.captcha_prompt)
@@ -118,7 +122,11 @@ class TestCaptchaParser(unittest.TestCase):
 
 
 class TestSubmitCaptchaWiring(unittest.TestCase):
-    """_cmd_submit 必须把 solver 和轮数原样传给 submit_registration。"""
+    """``_cmd_submit`` 把 captcha solver 与轮数原样传给 ``submit_registration``。
+
+    同时校验 solver 工厂收到的参数、工厂报错时退出码 2、结果里验证码轮次的
+    展示，以及需要验证码但没有 solver 时的提示。
+    """
 
     def setUp(self):
         p1 = mock.patch(
@@ -202,7 +210,7 @@ class TestSubmitCaptchaWiring(unittest.TestCase):
         self.prepare.assert_not_called()
 
     def test_valueerror_from_submit_exit_2(self):
-        """CLI 在 try 里调用 submit_registration，ValueError → 退出码 2。"""
+        """CLI 在 try 里调用 ``submit_registration``，``ValueError`` 被转成退出码 2。"""
         self.submit.side_effect = ValueError("captcha_attempts 必须是 >= 1 的 int")
         code, _, err = run([
             "submit", "--offline", "--captcha-attempts", "0",
@@ -216,20 +224,20 @@ class TestSubmitCaptchaWiring(unittest.TestCase):
     def test_success_prints_captcha_rounds(self):
         self.submit.return_value = _submit_result(
             ok=True, kind="success", message="注册成功",
-            dry_run=False, captcha_attempts=2,
+            captcha_attempts=2,
         )
         code, out, _ = run(
-            ["submit", "--offline", "--yes", *_identity_args()]
+            ["submit", "--offline", *_identity_args()]
         )
         self.assertEqual(code, 0)
         self.assertIn("验证码轮次: 2", out)
 
     def test_hint_when_captcha_without_solver(self):
         self.submit.return_value = _submit_result(
-            ok=False, kind="captcha", message="需要图形验证码", dry_run=False,
+            ok=False, kind="captcha", message="需要图形验证码",
         )
         code, out, _ = run(
-            ["submit", "--offline", "--yes", *_identity_args()]
+            ["submit", "--offline", *_identity_args()]
         )
         self.assertEqual(code, 1)
         self.assertIn("FAIL[captcha]", out)
@@ -238,13 +246,13 @@ class TestSubmitCaptchaWiring(unittest.TestCase):
 
     def test_no_hint_when_solver_given(self):
         self.submit.return_value = _submit_result(
-            ok=False, kind="captcha", message="需要图形验证码", dry_run=False,
+            ok=False, kind="captcha", message="需要图形验证码",
         )
         with mock.patch(
             "gen4399.cli._make_captcha_solver", return_value=self.solver
         ):
             code, out, _ = run([
-                "submit", "--offline", "--yes", "--captcha-prompt",
+                "submit", "--offline", "--captcha-prompt",
                 *_identity_args(),
             ])
         self.assertEqual(code, 1)
@@ -253,7 +261,7 @@ class TestSubmitCaptchaWiring(unittest.TestCase):
 
 
 class TestSubmitCaptchaValidation(unittest.TestCase):
-    """不 mock submit_registration：真实库内校验触发 CLI 退出码 2。"""
+    """不 mock 提交层：``--captcha-attempts`` 为 0/-1 时由真实校验以退出码 2 结束。"""
 
     def test_zero_or_negative_attempts_exit_2(self):
         for value in ("0", "-1"):
@@ -266,8 +274,9 @@ class TestSubmitCaptchaValidation(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("captcha_attempts", err)
                 self.assertNotIn("Traceback", err)
-                # 提交前就失败，不应产生任何结果行
-                self.assertNotIn("DRY-RUN:", out)
+                # 校验在提交前就失败，不应产生任何结果行
+                self.assertNotIn("OK: 注册成功", out)
+                self.assertNotIn("FAIL[", out)
 
 
 if __name__ == "__main__":

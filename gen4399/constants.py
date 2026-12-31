@@ -1,7 +1,10 @@
 """常量集中出口：规则、长度、端点、unified 字段策略。
 
-这些名字在 ``gen4399`` 顶层同样可用（保持兼容）；单独成模块是为了让「常量」
-和「函数/类」在使用时能分开——写业务代码时一般只需要顶层那十来个名字。
+名字从 :mod:`gen4399.core`、:mod:`gen4399._rules`、:mod:`gen4399.remote`、
+:mod:`gen4399.submit` 再导出。多数常量同时出现在 ``gen4399`` 顶层，但
+``UNIFIED_CAPTCHA_API``、``VERIFY_URL``、``UNIFIED_DROP_FIELDS``、
+``UNIFIED_SEND_REALNAME``、``ENCRYPTED_FIELDS`` 只在所属子模块和本模块
+提供，顶层没有；统一从本模块取可以避免记这些差异。
 
 举例::
 

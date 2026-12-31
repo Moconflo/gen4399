@@ -1,12 +1,13 @@
 """身份信息：真实姓名 / 身份证 / QQ 的校验，以及 txt 批量读取。
 
-本模块从 ``forms.py`` 拆出，负责：
+本模块负责：
 
 * 字段级校验：``validate_realname`` / ``validate_idcard`` / ``validate_qq``
 * 身份对象：:class:`RegistrationProfile`
-* 文本格式：``parse_profile_line`` / ``load_profiles``
+* 文本格式：``parse_profile_line`` / ``load_profiles`` / ``load_profiles_auto``
 
-表单定义与整表校验仍在 :mod:`gen4399.forms`。
+表单定义与整表校验在 :mod:`gen4399.forms`；该模块也再导出本模块的公开名字
+（``RegistrationProfile``、校验函数、文本解析函数等）。
 """
 
 from __future__ import annotations
@@ -20,7 +21,8 @@ from typing import Literal
 
 from .core import Gen4399Error
 
-# sfz.txt 逐行加载时的容错策略：raise = 遇错抛异常，skip = 跳过坏行
+#: ``load_profiles(errors=...)`` 的合法取值：
+#: ``"raise"`` 遇错即抛，``"skip"`` 跳过坏行并发出 UserWarning
 ProfileLoadErrors = Literal["raise", "skip"]
 
 __all__ = [
@@ -48,11 +50,16 @@ _ID_CHECK = "10X98765432"
 def validate_realname(realname: str) -> list[str]:
     """校验真实姓名（复刻 4399 ``regRealName``）。
 
+    校验前会去掉全角空格和首尾空白；支持 2~30 位中文名，或带空格的英文名。
+
     Args:
         realname: 姓名。
 
     Returns:
         错误信息列表，空表示合规。
+
+    Raises:
+        TypeError: ``realname`` 不是 ``str``。
     """
     if not isinstance(realname, str):
         raise TypeError("realname 必须是 str")
@@ -81,13 +88,16 @@ def validate_idcard(idcard: str) -> list[str]:
     """校验身份证号（复刻 4399 ``__checkIdcard``）。
 
     规则：18 位、出生日期合法（1850~2050）、GB 11643 校验码正确。
-    15 位身份证 4399 一律拒绝。
+    会先去掉首尾空白并把末位 ``x`` 转成大写；15 位身份证一律拒绝。
 
     Args:
         idcard: 身份证号。
 
     Returns:
         错误信息列表，空表示合规。
+
+    Raises:
+        TypeError: ``idcard`` 不是 ``str``。
     """
     if not isinstance(idcard, str):
         raise TypeError("idcard 必须是 str")
@@ -107,11 +117,16 @@ def validate_idcard(idcard: str) -> list[str]:
 def validate_qq(qq: str) -> list[str]:
     """校验 QQ 号（复刻 4399 ``regQq``：4~11 位数字）。
 
+    会先去掉首尾空白；空字符串视为未填写，直接返回空列表。
+
     Args:
         qq: QQ 号。
 
     Returns:
         错误信息列表，空表示合规。
+
+    Raises:
+        TypeError: ``qq`` 不是 ``str``。
     """
     if not isinstance(qq, str):
         raise TypeError("qq 必须是 str")
@@ -134,7 +149,11 @@ class InvalidProfileError(Gen4399Error, ValueError):
 class RegistrationProfile:
     """一份注册用的身份信息。
 
-    仅用于**本地校验和填表清单生成**，本库不会把它发送到任何服务器。
+    对象本身不发起网络请求：构造、校验和生成填表清单都在本地完成。
+    显式调用 :func:`gen4399.submit_registration` 提交注册时，``realname`` /
+    ``idcard`` 会按所选路径发给 4399（``web`` 路径还会带上 ``qq``；
+    ``unified`` 路径是否携带实名字段取决于
+    :data:`gen4399.submit.UNIFIED_SEND_REALNAME`，默认 ``True``）。
 
     Attributes:
         realname: 真实姓名。
@@ -188,14 +207,14 @@ class RegistrationProfile:
         return self
 
     def masked_idcard(self) -> str:
-        """打码后的身份证号（保留前 6 后 4），用于日志输出。"""
+        """打码后的身份证号：通常保留前 6 后 4，10 位及以内全部替换为 ``*``。"""
         s = self.idcard.strip()
         if len(s) <= 10:
             return "*" * len(s)
         return s[:6] + "*" * (len(s) - 10) + s[-4:]
 
     def masked(self) -> str:
-        """打码后的整体描述，可安全写日志。"""
+        """用于日志的脱敏描述：姓名保留首字、身份证打码、QQ 保留前 2 位。"""
         parts = [self.realname[:1] + "*" * max(0, len(self.realname) - 1),
                  self.masked_idcard()]
         if self.qq:
@@ -269,7 +288,7 @@ def parse_profile_line(
     return profile
 
 
-#: 可能的表头关键词（用于自动跳过首行表头）
+#: 可能的表头关键词（用于自动跳过首个数据行）
 _HEADER_REALNAME = {"姓名", "name", "realname", "真实姓名"}
 _HEADER_IDCARD = {"身份证号", "身份证", "idcard", "id", "idnumber"}
 
@@ -306,7 +325,10 @@ def load_profiles_auto(
     skip_header: bool | None = None,
     out: "object | None" = None,
 ) -> list["RegistrationProfile"]:
-    """读身份文件：未指定编码时先按 UTF-8-SIG，失败自动回退 GB18030。
+    """读身份文件：未指定编码时先按 UTF-8-SIG，解码失败再回退 GB18030。
+
+    只有遇到 ``UnicodeDecodeError`` 才回退；``stdin``（``path="-"``）不回退。
+    回退成功且 ``out`` 非 ``None`` 时，向 ``out`` 打印一行提示。
 
     Args:
         path: 身份文件路径（``"-"`` 表示 stdin，不回退编码）。
@@ -365,10 +387,13 @@ def load_profiles(
 
     - 每行一个身份：``真实姓名|身份证号`` 或 ``真实姓名|身份证号|QQ``
     - 空行与 ``#`` 开头的注释行会被跳过
-    - 首行如果像表头（如 ``姓名|身份证号``）会自动跳过
+    - 首个数据行如果像表头（如 ``姓名|身份证号``，且 ``skip_header`` 为
+      ``None``）会自动跳过
     - 支持 UTF-8 BOM（默认 ``utf-8-sig``）和全角竖线 ``｜``
     - ``path="-"`` 时从标准输入读取
     - 默认按身份证号去重；默认任一行不合法即整体报错（错误信息带行号）
+    - 文件路径存在时，如果组/其他用户还有权限位（``mode & 0o077``），
+      会发 UserWarning 提醒（文件含身份证号等敏感信息）
 
     Args:
         path: 文本文件路径，或 ``"-"`` 表示 stdin。
@@ -383,6 +408,7 @@ def load_profiles(
 
     Raises:
         FileNotFoundError: 文件不存在。
+        UnicodeDecodeError: 文件内容无法按 ``encoding`` 解码。
         InvalidProfileError: 某行格式/内容不合法（``errors="raise"``），
             或文件里没有有效行。
         ValueError: ``errors`` 取值非法。

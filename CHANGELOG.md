@@ -2,6 +2,65 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-31
+
+### 移除
+
+- 删除 WebUI（`web/` 前端、`gen4399/webui.py` 后端、`tests/test_webui.py` 及相关
+  CI）与 Android App（`apk/` 工程、`apk/README.md` 及相关 CI）；仓库只保留纯 Python
+  实现。
+- 删除 C 与 Node 移植版（`ports/c/`、`ports/node/`、`ports/README.md` 及对应 CI）。
+- 移除文档中指向上述已删除组件的说明与链接。
+- **移除 dry-run 预演**：`submit_registration()` 删除 `dry_run` 参数（调用即提交），
+  `SubmitResult` 删除 `dry_run` 字段、`kind` 不再有 `dry_run`；`run_batch()` 删除
+  `dry_run` 参数；CLI `submit` / `batch` / 旧版 `--submit` 与
+  `scripts/make_account.py` 删除 `--yes` 和 `--dry-run`（调用即真实提交）；
+  `accounts dedupe` 删除 `--dry-run`（总是重写文件），其 `--json` 输出改为
+  `{before, after, removed}`。`prepare` / `prepare_registration()` 仍然只准备、
+  不提交，这不是 dry-run。
+
+### 修复
+
+- `gen4399 batch`：新增 `--output-file FILE` 并真正传给 `run_batch(output=...)`；
+  `--offline` 传给 `run_batch(verify_username=False)`；`--output DIR` 写汇总
+  `batch.json`。
+- `gen4399 login --output DIR` 写 `login.json`；`batch --output DIR` 写 `batch.json`。
+- `accounts check` 与 `captcha fetch` 现在读取 `--timeout` / `--retries` /
+  `--retry-delay` / `--max-total-timeout`；`accounts check` 把重试策略传给
+  `check_accounts()`（新增 `retry_policy` 参数）；`captcha fetch` 用同样参数构造
+  `RemoteSession`。
+- `accounts export` / `check` / `dedupe` 的 `--json` 现在有实际输出：
+  export 输出公开字段 JSON 数组，check 输出 `{checked, alive, results, changed?}`，
+  dedupe 输出 `{before, after, removed}`。
+- `WebCaptchaBank()` 在默认用户字库为空时只把种子读进内存，`path` 仍指向用户字库，
+  学习结果不再写回包内 `_web_captcha_seed.json`。
+- `RegistrationBundle.masked_fields()` / `as_text()` / `to_dict(False)` / `repr()`
+  与 `--build-form` 默认现在也遮姓名与 QQ（`username` 仍为明文）。
+
+### 变更
+
+- Python 最低版本要求提升到 **3.15**：`requires-python = ">=3.15"`、trove
+  classifier、ruff `target-version = "py315"`、mypy `python_version = "3.15"`、
+  CI 的两个 workflow 矩阵均改为 3.15；README 与 docs 同步更新。
+
+### 文档
+
+- README 开头保留项目来源说明：「这个项目原本是为男朋友写的，不过现在嗯...算了」。
+- 以当前源码为准重写 `README.md`、`docs/rules.md`、`docs/submit.md`、
+  `docs/faq.md`、`docs/project-overview.md`、`CONTRIBUTING.md`、`SECURITY.md`：
+  - 顶层 `__all__` 更正为 46 个；
+  - 验证码文档更正为「web / unified 两条路径都处理」，并说明库内置 60×30 模板
+    识别器与 web 150×45 自学习字库；
+  - unified 默认提交实名（`UNIFIED_SEND_REALNAME=True`）；
+  - web 种子字库更正为 29 个字符 / 414 个字形；
+  - CLI `generate` 的批量未启用 `unique`；
+  - 删除无法从代码核实的覆盖率、识别准确率、历史建号结果等「当前保证」式表述；
+    协议抓包与建号记录保留为历史记录并明确标注。
+- `docs/notes/` 保留为早期历史自审记录，并补充历史性质说明，不改写其中的历史结论。
+- 同步移除 `README.md`、`docs/submit.md`、`docs/faq.md`、`docs/project-overview.md`、
+  `SECURITY.md` 中关于 dry-run / `--yes` 的说明与示例，明确「`prepare` 只准备、
+  `submit` 类调用即提交」；历史条目与 `docs/notes/` 保持原样。
+
 ## [3.31.2] - 2026-11-14
 
 ### 修复（APK）

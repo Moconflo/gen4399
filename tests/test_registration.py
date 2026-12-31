@@ -1,4 +1,10 @@
-"""gen4399.registration 单元测试（网络层全部打桩）。"""
+"""``gen4399.registration`` 单元测试（网络层全部打桩）。
+
+覆盖 ``verify_username=False`` 的纯本地准备（web/unified 字段、警告、
+身份校验）、``RegistrationBundle`` 的脱敏序列化/落盘/不可变/可哈希、
+``verify_username=True`` 时的生成用户名与显式查重（可用/被占）、
+用户名前后缀的透传与冲突，以及未知路径、非法身份与前缀过长的校验。
+"""
 
 import json
 import tempfile
@@ -74,10 +80,12 @@ class TestPrepareOffline(unittest.TestCase):
         b = prepare_registration(PROFILE, verify_username=False)
         masked = b.masked_fields()
         self.assertNotIn(VALID_ID, masked["sfz"])
+        self.assertEqual(masked["true_name"], "张*")
         self.assertTrue(set(masked["login_password"]) == {"*"})
         text = b.as_text()
         self.assertNotIn(VALID_ID, text)
         self.assertNotIn(b.password, text)
+        self.assertNotIn("张三", text)
 
     def test_as_text_show_pii(self):
         b = prepare_registration(PROFILE, verify_username=False)
@@ -93,7 +101,10 @@ class TestBundleSerialization(unittest.TestCase):
         self.assertEqual(data["username"], b.username)
         self.assertEqual(data["password"], "*" * len(b.password))
         self.assertNotEqual(data["idcard"], VALID_ID)
+        self.assertEqual(data["realname"], "张*")
+        self.assertEqual(data["qq"], "12*******")
         self.assertNotIn(VALID_ID, json.dumps(data, ensure_ascii=False))
+        self.assertNotIn("张三", json.dumps(data, ensure_ascii=False))
 
     def test_to_dict_full(self):
         b = prepare_registration(PROFILE, verify_username=False)
@@ -182,6 +193,7 @@ class TestBundle(unittest.TestCase):
         text = repr(b)
         self.assertNotIn(b.password, text)
         self.assertNotIn(VALID_ID, text)
+        self.assertNotIn("张三", text)
         self.assertIn("***", text)
 
     def test_frozen(self):

@@ -1,4 +1,18 @@
-"""unified 路径（``ptlogin.4399.com``，AES 加密 + 表单页）。"""
+"""unified 路径（``ptlogin.4399.com``，AES 加密 + 表单页）。
+
+流程：GET ``regFrame.do`` 拿注册表单的隐藏域与会话 → 用
+:func:`gen4399.submit._build_payload` 组装字段（剔除 ``UNIFIED_DROP_FIELDS``，
+``sec=1`` 时 AES 加密敏感字段）→ POST ``register.do``。
+
+服务端在风控下会改渲染带图形验证码的表单（``inputCaptcha`` +
+``captcha.do?captchaId=…``）：此时若提供了 ``captcha`` 回调，就取图识别后带
+验证码重提交，最多 ``captcha_attempts`` 轮（默认 3）。本路径提交的验证码是
+60×30 的小图，可用 :func:`gen4399.captcha.matcher_captcha_solver` 识别。
+
+POST 只发一次、不自动重试。浏览器提交 regFrame 里的表单时会带 Referer /
+Origin / Sec-Fetch-*；缺这些头时服务端会回 202 限流，因此本模块会补齐
+（见 :func:`submit_unified` 里的注释）。
+"""
 
 from __future__ import annotations
 
@@ -11,7 +25,6 @@ from ._common import _LOGIN_COOKIE_NAMES, present_login_cookies
 from .._submit_classify import _classify_response
 from .._submit_types import (
     SubmitResult,
-    _dry_run_result,
     _final_result,
     _redact_text,
     _safe_url,
@@ -38,7 +51,6 @@ def submit_unified(
     app_id: str,
     level: int,
     timeout: float,
-    dry_run: bool,
     retry_policy: RetryPolicy | None,
     started: float,
     on_response: ResponseHook | None = None,
@@ -51,7 +63,24 @@ def submit_unified(
 
     服务端在风控判定下会改渲染带图形验证码的表单（``inputCaptcha`` +
     ``captcha.do?captchaId=…``），此时若提供了 ``captcha`` 回调，就取图识别后
-    带 ``fCaptcha`` 重提交，最多 ``captcha_attempts`` 轮。
+    带验证码重提交，最多 ``captcha_attempts`` 轮（默认 3）。验证码字段名以
+    响应页为准：有 ``inputCaptcha`` 就发它，否则发 ``fCaptcha``。
+
+    Args:
+        bundle: 待提交的 :class:`~gen4399.registration.RegistrationBundle`。
+        app_id: 业务方 appId（同时用于 ``regFrame.do`` 与 ``register.do``）。
+        level: 注册等级。
+        timeout: 单次请求超时（秒）；仅在没有 ``transport`` 时用于新建会话。
+        retry_policy: 只作用于 GET；注册 POST 不重试。
+        started: 调用方记录的 ``time.monotonic()`` 起点，用于填 ``elapsed``。
+        on_response: 注册 POST 响应回调（每次 POST 后调用一次，含验证码重提交）。
+        captcha: 图形验证码识别回调；不传则遇验证码时返回 ``kind="captcha"``。
+        captcha_attempts: 验证码最多重试轮数（含重新取图）。
+        verify: 成功后是否复核账号（GET ``https://u.4399.com/``）。
+        transport: 可选传输选项；不给则新建 :class:`RemoteSession`。
+
+    Returns:
+        :class:`~gen4399._submit_types.SubmitResult`。
     """
     # 延迟导入：``UNIFIED_SEND_REALNAME`` 是模块级开关，运行期改了要立刻生效
     from . import _build_payload
@@ -67,7 +96,7 @@ def submit_unified(
     action = form.action or _http.REGISTER_URL
     # 浏览器提交 regFrame 里的表单时，Referer 是 regFrame 自身、并带 Origin /
     # Sec-Fetch-*。缺少这些头时服务端会返回 202 + 「请稍后再试~」
-    # （实测 2026-11-08：补齐后同一套字段直接建号成功）。
+    # （实测 2026-11-08：补齐后同一套字段直接建号成功；历史实测，非永久保证）。
     session.referer = form_url
     session.extra_headers = {
         "Origin": "https://ptlogin.4399.com",
@@ -81,17 +110,6 @@ def submit_unified(
     payload, encrypted = _build_payload(bundle, form, app_id, level)
     field_names = tuple(payload)
 
-    if dry_run:
-        return _dry_run_result(
-            bundle,
-            app_id=app_id,
-            endpoint=_safe_url(action) or "",
-            encrypted=encrypted,
-            field_names=field_names,
-            started=started,
-            message="dry-run：未发送 POST（需要显式 dry_run=False / --yes）",
-        )
-
     def _post(
         data: dict[str, str],
     ) -> tuple["_http.HttpResponse", tuple[str, ...]]:
@@ -103,7 +121,7 @@ def submit_unified(
             name
             for name in _LOGIN_COOKIE_NAMES
             if name in session.cookies and name not in before
-        )  # 与 _present_login_cookies 的区别：只看本次新增
+        )  # 与 present_login_cookies 的区别：只看本次 POST 新增的登录 Cookie
         return resp, new_login
 
     def _classify(resp, new_login):
@@ -168,7 +186,11 @@ def submit_unified(
 
 
 def _unified_captcha_id(body: str) -> str:
-    """从服务端重渲染的注册表单里取图形验证码的 ``captchaId``（没有则空串）。"""
+    """从服务端重渲染的注册表单里取图形验证码的 ``captchaId``。
+
+    页面里既没有 ``fCaptcha`` 也没有 ``inputCaptcha`` 时返回空串；有其中之一
+    但匹配不到 ``captchaId=…`` 时也返回空串（调用方据此停止验证码重试）。
+    """
     if "fCaptcha" not in body and "inputCaptcha" not in body:
         return ""
     match = _CAPTCHA_ID_RE.search(body)
@@ -178,7 +200,11 @@ def _unified_captcha_id(body: str) -> str:
 def _fetch_unified_captcha(
     session: "_http.RemoteSession", captcha_id: str
 ) -> bytes:
-    """拉一张 unified 图形验证码（JPEG/PNG 原始字节，绑定当前会话）。"""
+    """拉一张 unified 图形验证码（JPEG/PNG 原始字节，绑定当前会话的 USESSIONID）。
+
+    优先用 ``response.raw``（二进制原样返回），没有才退回 ``response.body`` 的
+    UTF-8 编码；空数据会抛 :class:`RemoteParseError`。
+    """
     url = f"{UNIFIED_CAPTCHA_API}?captchaId={urllib.parse.quote(captcha_id)}"
     response = session.get(url)
     image = response.raw or response.body.encode("utf-8", errors="replace")
@@ -204,7 +230,12 @@ def _captcha_retry_payload(
 ) -> dict[str, str]:
     """带验证码的重提交字段：优先用响应页表单的新隐藏域做基线。
 
-    ``sessionId`` 会被页面覆盖成本次验证码的 id（服务端据此校验）。
+    响应页能解析出表单隐藏域时，以它为基线（同样剔除
+    :data:`gen4399.submit.UNIFIED_DROP_FIELDS`，并补回原 payload 里的
+    ``username`` / ``password`` / ``passwordveri``；页面新下发的 ``sessionId``
+    等字段据此更新），否则沿用原 payload。最后把验证码写进
+    :func:`_captcha_field_name` 决定的字段（``inputCaptcha`` 优先，其次
+    ``fCaptcha``）。
     """
     retry = dict(payload)
     try:
@@ -226,7 +257,11 @@ def _captcha_retry_payload(
 
 
 def _form_url(app_id: str, level: int) -> str:
-    """构造注册面板 GET 地址（与服务端页面同参数）。"""
+    """构造注册面板 GET 地址（``regFrame.do``，参数与服务端页面一致）。
+
+    参数里 ``v`` 是毫秒时间戳（防缓存），其余大多是固定值；只有 ``appId`` /
+    ``level`` 来自调用方。
+    """
     params = {
         "regMode": "reg_normal",
         "postLoginHandler": "refreshParent",

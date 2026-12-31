@@ -1,4 +1,13 @@
-"""批量注册编排（gen4399.batch）的离线测试。"""
+"""批量注册编排（``gen4399.batch``）的离线测试。
+
+打桩 ``prepare_registration`` / ``submit_registration``，覆盖成功与失败统计、
+连续失败触发 ``max_failures`` 中止、预置 ``stop_event``、``verify_username``
+传给 ``prepare_registration``、指定 ``output`` 时按 ``idcard_hash`` + 成功记录
+跳过已完成的身份、进度回调、prepare 异常记为 ``error``，以及
+``BatchSummary.to_dict`` / ``BatchItem`` 的可读表示。
+
+``run_batch`` 没有预演模式：调用即逐个真实提交，测试只通过打桩避免联网。
+"""
 
 import json
 import tempfile
@@ -61,13 +70,13 @@ class TestRunBatch(unittest.TestCase):
         self.assertEqual(summary.failed, 1)
         self.assertEqual(summary.by_kind(), {"success": 1, "rejected": 1})
 
-    def test_dry_run_not_counted_as_failure(self):
+    def test_unknown_is_a_failure(self):
         summary, _ = self._run(
-            [_profile()], [_result(kind="dry_run", ok=False, message="dry")],
-            dry_run=True,
+            [_profile()], [_result(kind="unknown", ok=False, message="无法确定")],
         )
-        self.assertEqual(summary.failed, 0)
-        self.assertEqual(summary.by_kind(), {"dry_run": 1})
+        self.assertEqual(summary.success, 0)
+        self.assertEqual(summary.failed, 1)
+        self.assertEqual(summary.by_kind(), {"unknown": 1})
 
     def test_max_failures_aborts(self):
         profiles = [_profile() for _ in range(5)]
@@ -84,6 +93,15 @@ class TestRunBatch(unittest.TestCase):
         summary, calls = self._run([_profile()], [_result()], stop_event=event)
         self.assertTrue(summary.aborted)
         self.assertEqual(calls, [])
+
+    def test_verify_username_forwarded_to_prepare(self):
+        with mock.patch(
+            "gen4399.batch.prepare_registration", return_value=_bundle()
+        ) as prep, mock.patch(
+            "gen4399.batch.submit_registration", return_value=_result()
+        ):
+            run_batch([_profile()], interval=0, verify_username=False)
+        self.assertIs(prep.call_args.kwargs["verify_username"], False)
 
     def test_output_and_skip_existing(self):
         with tempfile.TemporaryDirectory() as tmp:

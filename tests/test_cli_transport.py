@@ -1,4 +1,9 @@
-"""CLI 传输参数测试：--proxy / --proxy-file / --random-ua 的解析与透传。"""
+"""CLI 传输参数测试：``--proxy`` / ``--proxy-file`` / ``--random-ua`` 的解析与透传。
+
+覆盖 legacy 与子命令两套解析器的默认值（策略为 ``round-robin``）、
+``_build_transport`` 在无选项时返回 ``None``、单代理补全协议、随机 UA、代理池
+文件加载，以及提交时 ``transport`` 确实传到了 ``submit_registration``。
+"""
 
 import contextlib
 import io
@@ -40,9 +45,9 @@ def run(argv):
 
 def _result(**kwargs):
     base = dict(
-        ok=False, kind="dry_run", message="dry-run", username="abc12345",
+        ok=True, kind="success", message="注册成功", username="abc12345",
         path="unified", app_id="u4399", endpoint="x",
-        encrypted_fields=(), login_cookies=(), field_names=(), dry_run=True,
+        encrypted_fields=(), login_cookies=(), field_names=(),
     )
     base.update(kwargs)
     return SubmitResult(**base)

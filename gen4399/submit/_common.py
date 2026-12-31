@@ -1,4 +1,10 @@
-"""提交流程的公共小工具（``gen4399.submit`` 包内部）。"""
+"""提交流程的公共小工具（``gen4399.submit`` 包内部）。
+
+包含：注册后的账号复核（:func:`verify_account`）、当前会话里登录 Cookie 的名字
+（:func:`present_login_cookies`）、JSONP 回调名（:func:`jsonp_callback`）、
+提交参数校验（:func:`validate_args`）以及把验证码识别结果回告给支持自学习的
+识别器（:func:`notify_captcha_feedback`）。
+"""
 
 from __future__ import annotations
 
@@ -21,6 +27,8 @@ __all__ = [
 
 #: 复核账号用的用户中心地址（页面里出现用户名即视为账号已生效）
 VERIFY_URL = "https://u.4399.com/"
+#: 登录成功后 4399 会下发的 Cookie 名（只看名字，不看值）。
+#: 与 :mod:`gen4399.login` 里的同名常量一致。
 _LOGIN_COOKIE_NAMES = (
     "Pauth", "Pauths", "Uauth", "Xauth", "Puser", "Pnick", "Qnick",
     "user_4399", "ck_accname", "ptusertype",
@@ -34,9 +42,12 @@ def verify_account(
 
     带 ``Pauth`` 等 Cookie GET ``https://u.4399.com/``，页面里出现用户名即认为
     账号已生效；拿不到页面 / 结构变化时返回 ``None``（无法判断，不下结论）。
+    这是尽力而为的复核：GET 抛出的任何异常都被吞掉并返回 ``None``。
 
     Returns:
-        ``True`` 已确认、``False`` 未确认（页面明确是未登录态）、``None`` 无法判断。
+        ``True`` 已确认（页面出现用户名）、``False`` 未确认（页面出现「请登录」
+        /「登录后」且没有用户名）、``None`` 无法判断（请求失败、空响应或页面
+        看不出状态）。
     """
     try:
         response = session.get(VERIFY_URL)
@@ -61,7 +72,10 @@ def present_login_cookies(session: "_http.RemoteSession") -> tuple[str, ...]:
 
 
 def jsonp_callback(prefix: str = "gen4399cb") -> str:
-    """生成一个合法的 JSONP 回调名。"""
+    """生成一个 JSONP 回调名：``<prefix>_<12 位十六进制>``。
+
+    不校验 ``prefix``，调用方需保证它本身能当 JS 标识符（默认 ``gen4399cb``）。
+    """
     return f"{prefix}_{secrets.token_hex(6)}"
 
 
@@ -74,6 +88,19 @@ def validate_args(
     captcha_attempts: int = 3,
     transport: "TransportOptions | None" = None,
 ) -> None:
+    """校验 :func:`gen4399.submit.submit_registration` 的参数（不联网）。
+
+    逐项检查并在不合法时抛异常：
+
+    * ``bundle`` 类型不对 → ``TypeError``；``bundle.path`` 不是 ``web`` /
+      ``unified`` → :class:`SubmitError`；
+    * ``app_id`` 为空/非字符串、``level`` 非 ``int`` 或 < 0 → ``ValueError``
+      （``bool`` 不算合法 ``int``）；``timeout`` 非数值 → ``TypeError``，
+      ``<= 0`` → ``ValueError``；
+    * ``transport`` 不是 ``TransportOptions`` → ``TypeError``；
+    * ``captcha`` 不可调用 → ``TypeError``；``captcha_attempts`` 不是 >= 1 的
+      ``int``（``bool`` 也不行）→ ``ValueError``。
+    """
     if not isinstance(bundle, RegistrationBundle):
         raise TypeError("bundle 必须是 RegistrationBundle")
     if bundle.path not in ("web", "unified"):
@@ -103,6 +130,9 @@ def validate_args(
 def notify_captcha_feedback(solver, image: bytes, code: str, accepted: bool) -> None:
     """如果识别器支持 ``feedback``（自学习字库），把这次结果告诉它。
 
+    识别器有可调用的 ``feedback`` 属性时，调用 ``feedback(image, code, accepted)``；
+    目前 web 路径的 :func:`gen4399.captcha_web.learning_captcha_solver` 支持它，
+    只在服务端 ``verifyCode`` 判定通过（``accepted=True``）时把字形写回字库。
     识别器抛异常不影响注册流程——学习是尽力而为。
     """
     callback = getattr(solver, "feedback", None)

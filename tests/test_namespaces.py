@@ -1,4 +1,8 @@
-"""分层命名空间（gen4399.constants / gen4399.captcha 等）的一致性测试。"""
+"""分层命名空间（constants / captcha / forms / identity / remote / submit）测试。
+
+校验顶层 ``__all__`` 与星号导入一致且包含核心 API，各子模块 ``__all__`` 中
+的名字都可解析，并确认它们复用的是底层实现里的同一对象，而不是副本。
+"""
 
 import unittest
 

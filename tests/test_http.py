@@ -1,4 +1,10 @@
-"""gen4399.remote 的 HTTP 底层单元测试（不联网，替换 urlopen）。"""
+"""``gen4399.remote._http`` 的 GET 底层与 ``RetryPolicy`` 单元测试（不联网）。
+
+用 Mock 替换 ``urllib.request.urlopen``，覆盖成功、HTTP 错误状态与
+``HTTPError``、超时/网络/OSError 映射、响应体大小上限、UTF-8 解码容错、
+瞬态错误重试、4xx 不重试、5xx 重试、重试耗尽、非法重试次数、异常携带 URL、
+429 的 ``Retry-After``，以及退避延迟上限和参数校验。
+"""
 
 import socket
 import unittest

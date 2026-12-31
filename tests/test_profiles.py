@@ -1,4 +1,10 @@
-"""身份信息文件（姓名|身份证号[|QQ]）解析与加载测试。"""
+"""身份信息文件（``姓名|身份证号[|QQ]``）解析与加载测试。
+
+覆盖单行解析（空白、全角竖线、BOM、空 QQ、错误列数与行号）、``load_profiles``
+的注释/空行/表头跳过、GBK/UTF-8 BOM、默认去重与 ``dedupe=False``、
+``errors="skip"``、标准输入 ``-``、宽松权限警告，以及
+``load_profiles_auto`` 的 UTF-8-SIG → GB18030 回退。
+"""
 
 import io
 import sys

@@ -1,13 +1,15 @@
 """gen4399 核心实现：4399 注册账号名 / 密码的生成与校验。
 
-规则来源（均已实测核对）：
+规则来源：
   * 4399 前端 `validation.js` 中的 `CheakPWD()` / `CheakUsername()`
   * https://web.4399.com/user/reg.php 注册页的表单提示
   * 服务端报错文案 `用户名只能为6~20位的字母数字组合`
 
+规则快照的版本与核对记录见 :mod:`gen4399._rules`。
+
 密码规则
 --------
-- 长度 6~20 个字符（注册；登录允许更短，本库只管注册）
+- 长度 6~20 个字符（这里只校验注册规则；本库的登录接口不调用密码规则校验）
 - 只允许 ASCII 字母和数字
 - 不允许纯数字 / 纯小写字母 / 纯大写字母
 - 区分大小写
@@ -16,7 +18,7 @@
 ----------
 - 长度 6~20 个字符
 - 只允许 ASCII 字母和数字
-- 允许纯数字（4399 自动分配的账号就是 10 位纯数字）
+- 允许纯数字（4399 自动分配的账号通常是 10 位纯数字）
 - 不允许下划线、@、中文等（服务端会拒绝）
 """
 
@@ -92,11 +94,15 @@ _UPPER_RE = re.compile(r"[A-Z]+")
 
 
 class Gen4399Error(Exception):
-    """本库所有异常的基类。"""
+    """本库自定义异常的基类。
+
+    参数类型/取值错误等仍可能直接抛 ``TypeError`` / ``ValueError``；
+    这里只统一库自己定义的异常类型。
+    """
 
 
 class InvalidLengthError(Gen4399Error, ValueError):
-    """长度参数不合法（不在 6~20 之间，或随机部分不足 1 位）。"""
+    """长度参数不合法（不在 6~20 之间、随机部分不足 1 位或固定部分超长）。"""
 
 
 class InvalidFixedPartError(Gen4399Error, ValueError):
@@ -165,9 +171,11 @@ def _check_length_int(length: object) -> None:
 def validate_fixed_part(value: object, name: str) -> None:
     """校验 prefix / suffix 只含 ASCII 字母数字。
 
+    空字符串视为合法（相当于不设置固定部分）。
+
     Args:
         value: 待校验的固定部分。
-        name: ``"prefix"`` 或 ``"suffix"``，用于错误信息。
+        name: ``"prefix"`` 或 ``"suffix"``，用于选择异常类型和错误信息。
 
     Raises:
         InvalidPrefixError: prefix 不合法。
@@ -185,10 +193,10 @@ def validate_fixed_part(value: object, name: str) -> None:
         )
 
 
-#: 兼容旧名字（1.8.x 内部使用）；新代码请用 :func:`validate_fixed_part`。
+#: 兼容旧名字（1.8.x 内部使用）；行为与 :func:`validate_fixed_part` 相同。
 _check_fixed_part = validate_fixed_part
 
-#: 兼容 1.9.x 的旧公开名；新代码请用 :func:`validate_fixed_part`。
+#: 兼容 1.9.x 的旧公开名；行为与 :func:`validate_fixed_part` 相同。
 check_fixed_part = validate_fixed_part
 
 
@@ -220,13 +228,14 @@ def validate(password: str) -> list[Violation]:
         password: 待校验的密码明文。
 
     Returns:
-        违规列表；空列表表示完全合规。
+        违规列表；空列表表示完全合规。长度、字符集、纯数字/纯小写/纯大写
+        会分别检查，一次返回所有命中的违规项。
 
     Raises:
         TypeError: 传入的不是 ``str``。
 
     Examples:
-        >>> validate("abc")
+        >>> validate("abc")  # doctest: +ELLIPSIS
         [Violation(code='length', message='长度必须...')]
         >>> validate("Abc12345")
         []
@@ -262,7 +271,7 @@ def validate_username(username: str) -> list[Violation]:
     """校验用户名（账号名）是否符合 4399 注册规则。
 
     规则与密码不同：用户名只校验「长度 6~20」和「字母数字」，
-    **允许纯数字**（4399 自动分配的账号就是 10 位纯数字）。
+    **允许纯数字**（4399 自动分配的账号通常是 10 位纯数字）。
 
     Args:
         username: 待校验的账号名。
@@ -328,6 +337,10 @@ def entropy_bits(
         （CLI 的 ``--entropy`` 会额外校验），方便用来评估任意长度的随机串。
 
     Raises:
+        TypeError: ``length`` / ``prefix_length`` / ``suffix_length`` /
+            ``charset_size`` 不是 int（``bool`` 也算类型错误）。
+        ValueError: ``prefix_length`` / ``suffix_length`` 为负，或
+            ``charset_size < 2``。
         InvalidLengthError: 固定部分长度超过了总长度。
     """
     _check_length_int(length)
@@ -402,14 +415,15 @@ def generate(
 
     Note:
         实现采用"随机生成 + 拒绝不满足类别约束的串"的拒绝采样。
-        被拒绝的只有纯数字 / 纯小写 / 纯大写这三种极少数情况，
-        对分布的影响可以忽略；固定部分占满长度时会退化为低概率命中，
+        字符集和固定部分都只含字母数字，所以只会因纯数字 / 纯小写 /
+        纯大写而被拒绝；固定部分越长、随机部分越短，命中率可能降低，
         因此保留 ``max_attempts`` 保护。
 
     Raises:
-        InvalidLengthError: length 越界，或前缀+后缀占满全部长度。
+        InvalidLengthError: length 越界，或前缀+后缀让随机部分不足 1 位。
         InvalidPrefixError: 前缀含非字母数字字符。
         InvalidSuffixError: 后缀含非字母数字字符。
+        ValueError: ``max_attempts < 1``，或 ``charset`` 不是合法字符集。
         TypeError: 参数类型错误。
         GenerationError: 超过 ``max_attempts`` 仍未生成合法密码。
 
@@ -561,9 +575,10 @@ def generate_username(
         符合规则的用户名，形如 ``prefix + 随机部分 + suffix``。
 
     Raises:
-        InvalidLengthError: length 越界，或前缀+后缀占满全部长度。
+        InvalidLengthError: length 越界，或前缀+后缀让随机部分不足 1 位。
         InvalidPrefixError: 前缀含非字母数字字符。
         InvalidSuffixError: 后缀含非字母数字字符。
+        ValueError: ``max_attempts < 1``，或 ``charset`` 不是合法字符集。
         TypeError: 参数类型错误。
         GenerationError: 超过 ``max_attempts`` 仍未生成合法用户名。
 
