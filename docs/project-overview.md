@@ -112,7 +112,7 @@ lead-workspace/
 │   │   └── _api.py                654 行  # 业务层：取号/查重/批量/Account
 │   ├── constants.py            # 常量命名空间（规则/端点/字段策略）
 │   └── py.typed                # 类型标记（随包分发）
-├── tests/                      # 31 个测试文件 / 778 用例（覆盖率 93%）
+├── tests/                      # 测试用例（覆盖率 93%）
 ├── scripts/
 │   ├── make_account.py          423 行  # 便捷脚本：跑一次拿一个号（--yes 才提交）
 │   └── verify_rules.py           52 行  # 规则页面关键词冒烟检查

@@ -3,7 +3,7 @@ name: python
 on:
   push:
     branches: [main]
-    paths-ignore: ['apk/**', 'web/**', 'docs/**', '**/*.md']
+    paths-ignore: ['docs/**', '**/*.md']
   pull_request:
   workflow_dispatch:
 

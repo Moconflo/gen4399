@@ -21,29 +21,3 @@ registration-response-*.html
 
 # C 移植版的构建产物
 ports/c/build/
-
-# Android 构建产物
-ports/android/build/
-ports/android/*.apk
-ports/android/build/debug.keystore
-
-# Android (Gradle)
-ports/android/local.properties
-ports/android/.gradle/
-ports/android/app/build/
-ports/android/.kotlin/
-
-# Web 前端
-web/node_modules/
-web/dist/
-web/tsconfig.tsbuildinfo
-
-# APK 签名材料（不入库）
-apk/keystore/
-apk/keystore.properties
-apk/art/
-
-apk/.gradle/
-apk/app/.cxx/
-apk/app/build/
-apk/gradle.properties.local

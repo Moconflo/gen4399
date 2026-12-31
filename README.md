@@ -1,5 +1,7 @@
 # gen4399
 
+> 这个项目原本是为男朋友写的，不过现在嗯...算了
+
 生成与校验**符合 4399 注册规则**的密码与账号名。零依赖（只用标准库）。
 
 - 本地：生成 / 校验密码、用户名，估算熵，批量生成（可保证不重复）
@@ -95,51 +97,14 @@ python scripts/make_account.py --yes --form-path unified --proxy-file proxies.tx
 > 只支持 HTTP(S) 代理（SOCKS 需要额外依赖，本库保持零运行时依赖）。
 > 每次调用会自动取下一个代理；同一会话内（GET→POST→验证码）始终用同一个 IP。
 
-## WebUI 与 APK
-
-```bash
-python -m gen4399.webui            # → http://127.0.0.1:8765/
-gen4399 webui --port 9000 --open
-python -m gen4399.webui --dry-run-only   # 演示模式：禁止真实提交
-```
-
-前端是 **React 19 + TypeScript + Vite + Tailwind CSS 4**（`web/`），后端是 Python 标准库
-的 JSON API（`gen4399/webui.py`）。
-
-```bash
-cd web && npm install && npm run build   # 构建前端
-python -m gen4399.webui                  # 后端托管 web/dist
-# 开发时：python -m gen4399.webui + cd web && npm run dev（/api 自动代理）
-```
-
-页面里能：导入 `sfz.txt`（粘贴/选文件）→ 设定数量、前后缀、通道、间隔、验证码模式
-→ 后台跑 → 实时进度 → 导出 CSV/JSON。web 通道遇到验证码会**在浏览器里弹图**让你填。
-
-**Android App 是独立的**（仓库根目录 `apk/`）：原生 Kotlin + Compose 应用，
-自己实现协议，不依赖 WebUI。Gradle 9.7.0 / AGP 9.4.0 / Kotlin 2.4.20 / SDK 37 /
-Compose BOM 2026.08.00（compose-ui 1.12.0）。功能：导入 sfz.txt、设定数量与前后缀、
-选通道、跑批量、弹图识别验证码、导出 CSV。
-
-```bash
-proot-distro login ubuntu -- bash -lc '
-  cd apk && export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-arm64 &&
-  /opt/gradle-9.7.0/gradle-9.7.0/bin/gradle assembleDebug --no-daemon'
-```
-
-WebUI（`gen4399/webui.py`）与 APK 互不影响，各用各的。
-
-注册逻辑始终跑在 Termux 的 Python 服务里，APK 只是前端——协议改动只维护一处。
-
 ## 目录结构
 
 ```
 gen4399/           运行时包（core/identity/forms/registration/cli/submit/remote/…）
   submit/          提交流程包：web.py / unified.py / _common.py
   captcha_web.py   web 150×45 自学习识别器（种子字库 _web_captcha_seed.json）
-tests/             778 个用例（覆盖率 93%）
+tests/             测试用例（覆盖率 93%）
 scripts/           make_account.py（跑一次拿一个号）、verify_rules.py（规则冒烟）
-web/               WebUI 前端（React 19 + TS + Vite + Tailwind 4）
-apk/               独立 Android App（Kotlin + Compose，自带协议实现）
 ports/             Node 版与 C 版移植（核心协议，见 ports/README.md）
 docs/              rules / submit / faq / project-overview / notes（早期自审记录）
 ```
