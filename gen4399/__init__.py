@@ -102,6 +102,8 @@ from .submit import (
     WEB_CAPTCHA_API,
     WEB_CHECK_USER_API,
     WEB_REG_API,
+    WEB_REG_PAGE_URL,
+    WEB_VALIDATE_USER_API,
     WEB_VERIFY_CODE_API,
     submit_registration,
 )

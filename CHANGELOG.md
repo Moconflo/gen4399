@@ -21,6 +21,12 @@
 
 ### 修复
 
+- `web` 注册路径按当前浏览器结构重写：先 GET `/user/reg.php`；提交前 GET
+  `_c=reg&_a=checkUser&type=user` 校验用户名（失败返回 `kind="rejected"`，不再继续
+  注册）；注册请求从 POST 改为 GET JSONP（字段走 query）；验证码通过后重新取
+  `encryptCode` 并重新加密密码，再带 `chk_code` 重提交。新增
+  `WEB_REG_PAGE_URL`、`WEB_VALIDATE_USER_API` 常量与 `RemoteSession.get_once()`
+  （web 注册 GET 单次发送，避免重试导致重复注册）。
 - `gen4399 batch`：新增 `--output-file FILE` 并真正传给 `run_batch(output=...)`；
   `--offline` 传给 `run_batch(verify_username=False)`；`--output DIR` 写汇总
   `batch.json`。
@@ -39,9 +45,12 @@
 
 ### 变更
 
-- Python 最低版本要求提升到 **3.15**：`requires-python = ">=3.15"`、trove
-  classifier、ruff `target-version = "py315"`、mypy `python_version = "3.15"`、
-  CI 的两个 workflow 矩阵均改为 3.15；README 与 docs 同步更新。
+- Python 最低版本要求提升到 **3.14**：`requires-python = ">=3.14"`、trove
+  classifier、ruff `target-version = "py314"`、mypy `python_version = "3.14"`、
+  CI 的两个 workflow 矩阵均改为 3.14；README 与 docs 同步更新。
+- 构建元数据迁移到 PEP 639：`license = "MIT"`、`license-files = ["LICENSE"]`，
+  移除已弃用的 license classifier，构建要求 `setuptools>=77`；本地 wheel/sdist
+  构建不再产生 setuptools 弃用警告。
 
 ### 文档
 

@@ -1,24 +1,30 @@
 """web 注册路径「图形验证码」流程测试：全部离线，不联网、不建号。
 
-``gen4399.submit._submit_web`` 在服务端返回 ``code=200`` 时的编排::
+web 注册现在全程是 GET（浏览器用 ``$.getJSON`` 提交表单，字段走 query）::
 
-    POST /user/?_c=reg                 # 首次提交（不带 chk_code）
-    GET  /util/?_c=code&t=reg          # 拉验证码 PNG（绑定当前会话）
-    captcha(png_bytes)                 # 调用方识别（人工 / OCR）
-    GET  /user/?_c=reg&_a=verifyCode   # 校验 → {"state": true}
-    POST /user/?_c=reg + chk_code      # 带验证码重提交
+    GET  /user/reg.php                                  # 先加载注册页
+    GET  /user/?_c=reg&_a=checkUser&type=user&user=…    # 用户名校验，state=true 才继续
+    GET  /user/?_c=login&_a=checkUser&user=…            # 取 encryptCode
+    GET  /user/?_c=reg&jsoncallback=…&<字段>            # 首次注册（不带 chk_code）
+    GET  /util/?_c=code&t=reg                           # 拉验证码 PNG（绑定当前会话）
+    captcha(png_bytes)                                  # 调用方识别（人工 / OCR）
+    GET  /user/?_c=reg&_a=verifyCode&code=…             # 校验 → {"state": true}
+    GET  /user/?_c=login&_a=checkUser&user=…            # 重新取 encryptCode
+    GET  /user/?_c=reg&jsoncallback=…&<字段>&chk_code   # 重新加密后带验证码重提交
 
-以上是示意：实际请求还会带 ``jsoncallback``、时间戳等参数。覆盖一轮/两轮成功、
-默认轮数用尽、入参轮数生效、每轮校验通过但重提交仍要求验证码、空识别码跳过
-verifyCode、verifyCode 返回非 JSONP、识别回调拿到原始 PNG 字节、识别结果去
-空白、``None`` 视为空串、每次 POST 都触发 ``on_response``、空图报
-``RemoteParseError``，以及响应边界与入参校验。``submit_registration`` 调用即
-提交（没有 dry-run 模式），不联网、不建号。
+以上是示意：实际请求还会带 ``jsoncallback``、时间戳等参数。服务端返回
+``code=200`` 时进入上面的验证码编排；覆盖一轮/两轮成功、默认轮数用尽、入参
+轮数生效、每轮校验通过但重新 GET 仍要求验证码、空识别码跳过 verifyCode、
+verifyCode 返回非 JSONP、识别回调拿到原始 PNG 字节、识别结果去空白、
+``None`` 视为空串、每次注册 GET 都触发 ``on_response``、验证码通过后重新取
+encryptCode 并重新加密、空图报 ``RemoteParseError``，以及响应边界与入参校验。
+``submit_registration`` 调用即提交（没有 dry-run 模式），不联网、不建号。
 
 本文件用「按 URL 前缀路由」的假会话替换
 ``gen4399.submit._http.RemoteSession``：``get()`` 按前缀返回不同的
-``HttpResponse``，``post()`` 按调用次数消费预设响应序列。这样既能覆盖
-多轮 GET/POST，又不会碰到真实网络。
+``HttpResponse``；带 ``jsoncallback=gen4399reg_`` 的注册 GET 按调用次数消费
+预设响应序列；``get_once()`` 委托给 ``get()`` 并记录调用，用来确认注册 GET 走
+的是单次尝试路径。这样既能覆盖多轮 GET 序列，又不会碰到真实网络。
 
 不复用 ``tests/test_submit.py`` 的 ``FakeSession``（它只返回固定响应），
 避免改变既有测试的行为。
@@ -26,6 +32,7 @@ verifyCode、verifyCode 返回非 JSONP、识别回调拿到原始 PNG 字节、
 
 import json
 import unittest
+import urllib.parse
 from collections.abc import Callable
 from unittest import mock
 
@@ -37,6 +44,8 @@ from gen4399.submit import (
     WEB_CAPTCHA_API,
     WEB_CHECK_USER_API,
     WEB_REG_API,
+    WEB_REG_PAGE_URL,
+    WEB_VALIDATE_USER_API,
     WEB_VERIFY_CODE_API,
     submit_registration,
 )
@@ -58,13 +67,18 @@ def jsonp(payload: dict) -> str:
     return "gen4399cb_test(" + json.dumps(payload, ensure_ascii=False) + ")"
 
 
+def validate_body(state: bool = True, message: str = "") -> str:
+    """注册前用户名校验（``_c=reg&_a=checkUser&type=user``）的响应。"""
+    return jsonp({"state": state, "msg": message})
+
+
 def captcha_required_body(message: str = "注册异常，需校验验证码") -> str:
-    """首次注册 POST 的响应：要求图形验证码（code=200）。"""
+    """首次注册 GET 的响应：要求图形验证码（code=200）。"""
     return jsonp({"state": False, "code": 200, "msg": message})
 
 
 def success_body() -> str:
-    """带 chk_code 重提交后成功（实测响应样本的简化版）。"""
+    """带 chk_code 重新 GET 后成功（实测响应样本的简化版）。"""
     return jsonp({
         "state": True,
         "code": 300,
@@ -154,12 +168,15 @@ class RecordingSolver:
 
 
 class RoutedFakeSession:
-    """按 URL 前缀路由的假 ``RemoteSession``。
+    """按 URL 前缀路由的假 ``RemoteSession``（web 注册现在全是 GET）。
 
-    * ``get()``：按 :attr:`routes` 的前缀顺序匹配，返回对应响应；
-      没有匹配就报错（避免测试意外走真实网络）。
-    * ``post()``：按调用顺序消费 :attr:`post_responses`，并记录
-      ``(url, payload)``；超出预期也直接报错。
+    * ``get()``：注册 GET（URL 带 ``jsoncallback=gen4399reg_``）按调用顺序
+      消费 :attr:`reg_responses`，把 query 解析成 dict 记录到 ``reg_calls``，
+      并按下标套用 :attr:`reg_cookies`；其余请求按 :attr:`routes` 的前缀顺序
+      匹配，没有匹配就报错（避免测试意外走真实网络）。
+    * ``get_once()``：生产代码对注册 GET 优先调用它（保证不自动重试），这里
+      委托给 :meth:`get` 以沿用路由与记录；调用记在 ``get_once_calls``。
+    * ``post()``：web 路径已不再发 POST，调用即报错。
 
     配置放在类属性上，方便像现有 ``FakeSession`` 一样用
     ``mock.patch("gen4399.submit._http.RemoteSession", RoutedFakeSession)``
@@ -167,8 +184,8 @@ class RoutedFakeSession:
     """
 
     routes: list = []
-    post_responses: list = []
-    post_cookies: list = []
+    reg_responses: list = []
+    reg_cookies: list = []
     instances: list = []
 
     def __init__(self, *, timeout=DEFAULT_TIMEOUT, policy=None, referer=None):
@@ -177,11 +194,31 @@ class RoutedFakeSession:
         self.referer = referer
         self.cookies: dict[str, str] = {}
         self.get_calls: list[str] = []
-        self.post_calls: list[tuple[str, dict[str, str]]] = []
+        self.get_once_calls: list[str] = []
+        self.reg_urls: list[str] = []
+        self.reg_calls: list[dict[str, str]] = []
         RoutedFakeSession.instances.append(self)
 
     def get(self, url: str):
         self.get_calls.append(url)
+        if "jsoncallback=gen4399reg_" in url:
+            index = len(self.reg_calls)
+            self.reg_urls.append(url)
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            self.reg_calls.append({k: v[0] for k, v in query.items()})
+            responses = type(self).reg_responses
+            if index >= len(responses):
+                raise AssertionError(
+                    f"第 {index + 1} 次注册 GET 超出预期"
+                    f"（只配置了 {len(responses)} 个响应）"
+                )
+            cookies = type(self).reg_cookies
+            if index < len(cookies):
+                self.cookies.update(cookies[index])
+            response = responses[index]
+            if isinstance(response, Exception):
+                raise response
+            return response
         for prefix, responder in type(self).routes:
             if url.startswith(prefix):
                 response = responder(url) if callable(responder) else responder
@@ -190,22 +227,14 @@ class RoutedFakeSession:
                 return response
         raise AssertionError(f"未配置 GET 路由：{url}")
 
+    def get_once(self, url: str):
+        self.get_once_calls.append(url)
+        return self.get(url)
+
     def post(self, url: str, data):
-        index = len(self.post_calls)
-        self.post_calls.append((url, dict(data)))
-        responses = type(self).post_responses
-        if index >= len(responses):
-            raise AssertionError(
-                f"第 {index + 1} 次 POST 超出预期"
-                f"（只配置了 {len(responses)} 个响应）"
-            )
-        cookies = type(self).post_cookies
-        if index < len(cookies):
-            self.cookies.update(cookies[index])
-        response = responses[index]
-        if isinstance(response, Exception):
-            raise response
-        return response
+        raise AssertionError(
+            f"web 路径的注册请求是 GET，不应发 POST：{url}"
+        )
 
     def get_count(self, prefix: str) -> int:
         """统计命中某个前缀的 GET 次数。"""
@@ -213,15 +242,20 @@ class RoutedFakeSession:
 
 
 class WebCaptchaTestBase(unittest.TestCase):
-    """公共夹具：web bundle + checkUser / 验证码 / verifyCode 路由。"""
+    """公共夹具：web bundle + 注册页/用户名校验/checkUser/验证码/verifyCode 路由。"""
 
     def setUp(self):
         RoutedFakeSession.instances.clear()
-        RoutedFakeSession.post_cookies = []
-        RoutedFakeSession.post_responses = [
+        RoutedFakeSession.reg_cookies = []
+        RoutedFakeSession.reg_responses = [
             make_response(captcha_required_body())
         ]
         RoutedFakeSession.routes = [
+            (WEB_REG_PAGE_URL, static(make_response("<html></html>"))),
+            (
+                WEB_VALIDATE_USER_API,
+                static(make_response(validate_body(True))),
+            ),
             (WEB_CHECK_USER_API, static(make_response(CHECK_USER_BODY))),
             (WEB_CAPTCHA_API, sequence(make_captcha_response(PNG_BYTES))),
             (WEB_VERIFY_CODE_API, sequence(make_response(verify_pass_body()))),
@@ -239,9 +273,9 @@ class WebCaptchaTestBase(unittest.TestCase):
     def session(self) -> RoutedFakeSession:
         return RoutedFakeSession.instances[-1]
 
-    def set_posts(self, *bodies: str) -> None:
-        """按顺序设置 web 注册 POST 的响应体。"""
-        RoutedFakeSession.post_responses = [
+    def set_regs(self, *bodies: str) -> None:
+        """按顺序设置 web 注册 GET 的响应体。"""
+        RoutedFakeSession.reg_responses = [
             make_response(body) for body in bodies
         ]
 
@@ -257,36 +291,38 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
     """code=200 之后「拉图 → 识别 → 校验 → 重提交」的编排与判定。"""
 
     def test_success_without_captcha(self):
-        """无验证码一次成功：保持原有行为，不拉图、不识别。"""
-        self.set_posts(success_body())
+        """无验证码一次成功：注册走单次 GET，不拉图、不识别。"""
+        self.set_regs(success_body())
         solver = RecordingSolver()
         result = submit_registration(self.bundle, captcha=solver)
 
         self.assertEqual(result.kind, "success")
         self.assertTrue(result.ok)
         self.assertEqual(result.captcha_attempts, 0)
-        self.assertEqual(len(self.session.post_calls), 1)
-        self.assertNotIn("chk_code", self.session.post_calls[0][1])
+        self.assertEqual(len(self.session.reg_calls), 1)
+        self.assertNotIn("chk_code", self.session.reg_calls[0])
+        # 注册 GET 走 get_once（不自动重试），且只走了一次
+        self.assertEqual(self.session.get_once_calls, self.session.reg_urls)
         self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 0)
         self.assertEqual(self.session.get_count(WEB_VERIFY_CODE_API), 0)
         self.assertEqual(solver.images, [])
 
     def test_captcha_required_without_solver(self):
-        """code=200 且未传 captcha：kind=captcha，仅一次 POST，不重试。"""
+        """code=200 且未传 captcha：kind=captcha，只发一次注册 GET，不重试。"""
         result = submit_registration(self.bundle)
 
         self.assertEqual(result.kind, "captcha")
         self.assertFalse(result.ok)
         self.assertFalse(result)
         self.assertEqual(result.captcha_attempts, 0)
-        self.assertEqual(len(self.session.post_calls), 1)
-        self.assertNotIn("chk_code", self.session.post_calls[0][1])
+        self.assertEqual(len(self.session.reg_calls), 1)
+        self.assertNotIn("chk_code", self.session.reg_calls[0])
         self.assertIn("captcha=", result.message)
         self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 0)
 
     def test_one_round_success(self):
-        """一轮验证码就通过：success、captcha_attempts=1、重提交带 chk_code。"""
-        self.set_posts(captcha_required_body(), success_body())
+        """一轮验证码就通过：success、captcha_attempts=1、重新 GET 带 chk_code。"""
+        self.set_regs(captcha_required_body(), success_body())
         solver = RecordingSolver("a1b2")
         result = submit_registration(self.bundle, captcha=solver)
 
@@ -296,30 +332,75 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertIn("第 1 轮", result.message)
         self.assertEqual(result.to_dict()["captcha_attempts"], 1)
 
-        # 首次 payload 不含 chk_code；重提交 payload 含且值正确
-        first_url, first_payload = self.session.post_calls[0]
-        second_url, second_payload = self.session.post_calls[1]
-        self.assertTrue(first_url.startswith(WEB_REG_API))
-        self.assertTrue(second_url.startswith(WEB_REG_API))
+        # 首次注册 GET 不含 chk_code；重新 GET 含且值正确（字段在 query）
+        first_payload = self.session.reg_calls[0]
+        second_payload = self.session.reg_calls[1]
+        self.assertTrue(self.session.reg_urls[0].startswith(WEB_REG_API))
+        self.assertTrue(self.session.reg_urls[1].startswith(WEB_REG_API))
         self.assertNotIn("chk_code", first_payload)
         self.assertEqual(second_payload["chk_code"], "a1b2")
         self.assertEqual(
             first_payload["login_name"], second_payload["login_name"]
         )
         self.assertEqual(second_payload["sfz"], self.bundle.idcard)
+        # 两次注册都走 get_once（单次尝试）
+        self.assertEqual(self.session.get_once_calls, self.session.reg_urls)
 
-        # GET 顺序：checkUser → 验证码图 → verifyCode（带 code 参数）→ 成功后复核
+        # GET 顺序：注册页 → 用户名校验 → 取 key → 注册 GET → 验证码图
+        # → verifyCode → 重新取 key → 注册 GET → 成功后复核
         urls = self.session.get_calls
-        self.assertEqual(len(urls), 4)
-        self.assertTrue(urls[3].startswith("https://u.4399.com"))
-        self.assertTrue(urls[0].startswith(WEB_CHECK_USER_API))
-        self.assertTrue(urls[1].startswith(WEB_CAPTCHA_API))
-        self.assertTrue(urls[2].startswith(WEB_VERIFY_CODE_API))
-        self.assertIn("code=a1b2", urls[2])
+        self.assertEqual(len(urls), 9)
+        self.assertTrue(urls[0].startswith(WEB_REG_PAGE_URL))
+        self.assertTrue(urls[1].startswith(WEB_VALIDATE_USER_API))
+        self.assertIn("type=user", urls[1])
+        self.assertIn("user=" + self.bundle.username, urls[1])
+        self.assertTrue(urls[2].startswith(WEB_CHECK_USER_API))
+        self.assertIn("user=" + self.bundle.username, urls[2])
+        self.assertIn("jsoncallback=gen4399reg_", urls[3])
+        self.assertTrue(urls[4].startswith(WEB_CAPTCHA_API))
+        self.assertTrue(urls[5].startswith(WEB_VERIFY_CODE_API))
+        self.assertIn("code=a1b2", urls[5])
+        self.assertTrue(urls[6].startswith(WEB_CHECK_USER_API))
+        self.assertIn("jsoncallback=gen4399reg_", urls[7])
+        self.assertTrue(urls[8].startswith("https://u.4399.com"))
+
+    def test_captcha_refetches_key_and_reencrypts(self):
+        """验证码通过后重新取 encryptCode，密码按新 key 重新加密。"""
+        from gen4399._des import encode_4399
+
+        self.set_regs(captcha_required_body(), success_body())
+        self.route(
+            WEB_CHECK_USER_API,
+            sequence(
+                make_response(CHECK_USER_BODY),
+                make_response(
+                    'gen4399cu_test({"state": false, "data": "newkey"})'
+                ),
+            ),
+        )
+        solver = RecordingSolver("k9")
+        result = submit_registration(self.bundle, captcha=solver)
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.kind, "success")
+        first, second = self.session.reg_calls
+        self.assertEqual(
+            first["login_password"],
+            encode_4399(self.bundle.password, "5c43e3"),
+        )
+        self.assertEqual(
+            second["login_password"],
+            encode_4399(self.bundle.password, "newkey"),
+        )
+        self.assertEqual(second["relogin_pwd"], second["login_password"])
+        self.assertNotEqual(
+            first["login_password"], second["login_password"]
+        )
+        self.assertEqual(self.session.get_count(WEB_CHECK_USER_API), 2)
 
     def test_second_round_success(self):
         """第一轮验证码错误 → 重新取图 → 第二轮通过：captcha_attempts=2。"""
-        self.set_posts(captcha_required_body(), success_body())
+        self.set_regs(captcha_required_body(), success_body())
         self.route(
             WEB_CAPTCHA_API,
             sequence(
@@ -341,8 +422,8 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertTrue(result.ok)
         self.assertEqual(result.captcha_attempts, 2)
         self.assertIn("第 2 轮", result.message)
-        self.assertEqual(len(self.session.post_calls), 2)
-        self.assertEqual(self.session.post_calls[1][1]["chk_code"], "good2")
+        self.assertEqual(len(self.session.reg_calls), 2)
+        self.assertEqual(self.session.reg_calls[1]["chk_code"], "good2")
         self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 2)
         self.assertEqual(self.session.get_count(WEB_VERIFY_CODE_API), 2)
         verify_urls = [
@@ -370,8 +451,8 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertFalse(result.ok)
         self.assertEqual(result.captcha_attempts, 3)
         self.assertIn("3 轮", result.message)
-        # 只在首提（code=200）时发了 1 次 POST，验证码没通过就不重提交
-        self.assertEqual(len(self.session.post_calls), 1)
+        # 只在首提（code=200）时发了 1 次注册 GET，验证码没通过就不重新 GET
+        self.assertEqual(len(self.session.reg_calls), 1)
         self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 3)
         self.assertEqual(self.session.get_count(WEB_VERIFY_CODE_API), 3)
 
@@ -396,8 +477,8 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertEqual(self.session.get_count(WEB_VERIFY_CODE_API), 2)
 
     def test_resubmit_still_requires_captcha(self):
-        """每轮都校验通过、但重提交仍返回 code=200：轮数用尽后判 captcha。"""
-        self.set_posts(
+        """每轮都校验通过、但重新 GET 仍返回 code=200：轮数用尽后判 captcha。"""
+        self.set_regs(
             captcha_required_body(),
             captcha_required_body(),
             captcha_required_body(),
@@ -419,10 +500,10 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertFalse(result.ok)
         self.assertEqual(result.captcha_attempts, 2)
         self.assertIn("2 轮", result.message)
-        # 1 次首提 + 2 次带 chk_code 的重提交
-        self.assertEqual(len(self.session.post_calls), 3)
+        # 1 次首提 + 2 次带 chk_code 的重新 GET
+        self.assertEqual(len(self.session.reg_calls), 3)
         self.assertEqual(
-            [payload["chk_code"] for _, payload in self.session.post_calls[1:]],
+            [payload["chk_code"] for payload in self.session.reg_calls[1:]],
             ["k1", "k2"],
         )
 
@@ -444,11 +525,11 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertEqual(result.captcha_attempts, 2)
         self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 2)
         self.assertEqual(self.session.get_count(WEB_VERIFY_CODE_API), 0)
-        self.assertEqual(len(self.session.post_calls), 1)
+        self.assertEqual(len(self.session.reg_calls), 1)
 
     def test_empty_code_then_success(self):
         """第一轮识别为空 → 第二轮识别通过：success、captcha_attempts=2。"""
-        self.set_posts(captcha_required_body(), success_body())
+        self.set_regs(captcha_required_body(), success_body())
         self.route(
             WEB_CAPTCHA_API,
             sequence(
@@ -463,11 +544,11 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertTrue(result.ok)
         self.assertEqual(result.captcha_attempts, 2)
         self.assertEqual(self.session.get_count(WEB_VERIFY_CODE_API), 1)
-        self.assertEqual(self.session.post_calls[1][1]["chk_code"], "ok42")
+        self.assertEqual(self.session.reg_calls[1]["chk_code"], "ok42")
 
     def test_verify_non_jsonp_then_success(self):
         """verifyCode 返回非 JSONP 文本：不崩溃，继续重新取图重试。"""
-        self.set_posts(captcha_required_body(), success_body())
+        self.set_regs(captcha_required_body(), success_body())
         self.route(
             WEB_CAPTCHA_API,
             sequence(
@@ -488,8 +569,8 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertEqual(result.kind, "success")
         self.assertTrue(result.ok)
         self.assertEqual(result.captcha_attempts, 2)
-        self.assertEqual(len(self.session.post_calls), 2)
-        self.assertEqual(self.session.post_calls[1][1]["chk_code"], "x2")
+        self.assertEqual(len(self.session.reg_calls), 2)
+        self.assertEqual(self.session.reg_calls[1]["chk_code"], "x2")
 
     def test_verify_non_jsonp_exhausted(self):
         """verifyCode 一直是异常文本且轮数用尽：判 captcha，消息含解析提示。"""
@@ -509,7 +590,7 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
 
     def test_solver_receives_raw_png_bytes(self):
         """每轮 captcha 回调拿到的都是图片原始字节（含非 UTF-8 的 0x89）。"""
-        self.set_posts(captcha_required_body(), success_body())
+        self.set_regs(captcha_required_body(), success_body())
         self.route(
             WEB_CAPTCHA_API,
             sequence(
@@ -537,13 +618,18 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
 
     def test_solver_output_is_stripped(self):
         """识别结果首尾空白会被去掉，再用于 verifyCode 和 chk_code。"""
-        self.set_posts(captcha_required_body(), success_body())
+        self.set_regs(captcha_required_body(), success_body())
         solver = RecordingSolver("  ab12  ")
         submit_registration(self.bundle, captcha=solver)
 
-        self.assertEqual(self.session.post_calls[1][1]["chk_code"], "ab12")
-        self.assertIn("code=ab12", self.session.get_calls[2])
-        self.assertNotIn("code=+ab12", self.session.get_calls[2])
+        self.assertEqual(self.session.reg_calls[1]["chk_code"], "ab12")
+        verify_urls = [
+            url
+            for url in self.session.get_calls
+            if url.startswith(WEB_VERIFY_CODE_API)
+        ]
+        self.assertIn("code=ab12", verify_urls[0])
+        self.assertNotIn("code=+ab12", verify_urls[0])
 
     def test_solver_none_treated_as_empty(self):
         """识别回调返回 None 等价于空串：不调用 verifyCode。"""
@@ -557,9 +643,9 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         self.assertEqual(self.session.get_count(WEB_VERIFY_CODE_API), 0)
         self.assertEqual(len(solver.images), 1)
 
-    def test_on_response_called_for_each_post(self):
-        """每次注册 POST（含带 chk_code 的重提交）都会触发 on_response。"""
-        self.set_posts(captcha_required_body(), success_body())
+    def test_on_response_called_for_each_reg_get(self):
+        """每次注册 GET（含带 chk_code 的重新 GET）都会触发 on_response。"""
+        self.set_regs(captcha_required_body(), success_body())
         seen = []
         solver = RecordingSolver("zz9")
         result = submit_registration(
@@ -585,7 +671,7 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
                 )
             ),
         )
-        self.set_posts(captcha_required_body(), success_body())
+        self.set_regs(captcha_required_body(), success_body())
         solver = RecordingSolver("fk1")
         result = submit_registration(self.bundle, captcha=solver)
 
@@ -608,14 +694,14 @@ class TestWebCaptchaFlow(WebCaptchaTestBase):
         )
         with self.assertRaises(RemoteParseError):
             submit_registration(self.bundle, captcha=RecordingSolver("x"))
-        self.assertEqual(len(self.session.post_calls), 1)
+        self.assertEqual(len(self.session.reg_calls), 1)
 
 
 class TestWebResponseEdges(WebCaptchaTestBase):
     """web 响应解析的边界：JSONP 合法但无法判定 / JSONP 本身不合法。"""
 
     def test_jsonp_without_state_code_msg_is_unknown(self):
-        self.set_posts(jsonp({"state": False}))
+        self.set_regs(jsonp({"state": False}))
         result = submit_registration(self.bundle)
 
         self.assertEqual(result.kind, "unknown")
@@ -624,7 +710,7 @@ class TestWebResponseEdges(WebCaptchaTestBase):
         self.assertIn("页面摘要", result.message)
 
     def test_empty_body_unknown_without_excerpt(self):
-        self.set_posts("")
+        self.set_regs("")
         result = submit_registration(self.bundle)
 
         self.assertEqual(result.kind, "unknown")
@@ -681,12 +767,12 @@ class TestCaptchaArguments(WebCaptchaTestBase):
         )
         self.assertEqual(result.kind, "captcha")
         self.assertEqual(result.captcha_attempts, 0)
-        self.assertEqual(len(self.session.post_calls), 1)
+        self.assertEqual(len(self.session.reg_calls), 1)
         self.assertEqual(self.session.get_count(WEB_CAPTCHA_API), 0)
 
     def test_callable_object_solver_accepted(self):
         """captcha 支持可调用对象（类实例），不要求是函数。"""
-        self.set_posts(captcha_required_body(), success_body())
+        self.set_regs(captcha_required_body(), success_body())
         solver = RecordingSolver("obj1")
         result = submit_registration(self.bundle, captcha=solver)
 

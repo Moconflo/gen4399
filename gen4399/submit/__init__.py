@@ -13,13 +13,16 @@
       POST /ptlogin/register.do + inputCaptcha   # 带验证码重提交，最多 captcha_attempts 轮
 
     web（web.4399.com 用户中心）
+      GET  /user/reg.php                  # 注册页（浏览器先加载）
+      GET  /user/?_c=reg&_a=checkUser     # 提交前用户名校验（type=user）
       GET  /user/?_c=login&_a=checkUser   # 取 encryptCode（encryptCode 在响应的 data 里）
-      POST /user/?_c=reg                  # DES 加密密码 + JSONP 响应
+      GET  /user/?_c=reg&jsoncallback=?   # DES 加密密码 + JSONP 响应（表单字段走 query）
         └─ 解析 {state, code, msg, validateState}
       code=200（风控要图形验证码）时：
         GET  /util/?_c=code&t=reg         # 150×45 验证码图片（绑定 WEBSESSION）
         GET  /user/?_c=reg&_a=verifyCode  # 校验验证码 → {state:true}
-        POST /user/?_c=reg + chk_code     # 带验证码重提交，最多 captcha_attempts 轮
+        重新取 encryptCode/重新加密后
+        GET  /user/?_c=reg&jsoncallback=?&chk_code=…  # 带验证码重提交，最多 captcha_attempts 轮
 
 本库不会自己发起提交：必须由调用方显式调用 :func:`submit_registration`；
 该函数**调用即提交**，没有预演模式。命令行 ``submit`` / ``batch``
@@ -27,10 +30,10 @@
 
 提交行为要点：
 
-* 两条路径的注册 POST **都永不自动重试**（``retry_policy`` 只作用于 GET）。
-  额外发出的 POST 只有两种：图形验证码重提交（见下条），以及
-  ``kind="throttled"``（服务端限流）时由 :func:`submit_registration` 按
-  ``throttle_retries``（默认 1 次）做的退避重试。
+* 两条路径的注册请求 **都永不自动重试**（``retry_policy`` 只作用于 GET）。
+  额外发出的注册请求只有两种：图形验证码重提交（见下条；web 为 GET，unified
+  为 POST），以及 ``kind="throttled"``（服务端限流）时由
+  :func:`submit_registration` 按 ``throttle_retries``（默认 1 次）做的退避重试。
 * **两条路径都支持图形验证码**（不是只有 web）：``captcha`` 回调返回文本后
   带验证码重提交，最多 ``captcha_attempts`` 轮（默认 3 轮）。
 * 成功后默认复核账号（``verify=True``）：带同一会话 GET
@@ -103,8 +106,8 @@ __all__ = [
 
 #: ``SubmitResult.kind`` 的合法取值（``SubmitKind`` 定义在 :mod:`._submit_types`，此处再导出）
 
-#: 注册 POST 响应回调（诊断用；收到原始 ``HttpResponse``，不改变提交行为；
-#: 回调抛出的异常会向上传播，此时 POST 已经发出）
+#: 注册请求响应回调（诊断用；收到原始 ``HttpResponse``，不改变提交行为；
+#: 回调抛出的异常会向上传播，此时请求已经发出）
 ResponseHook = Callable[["_http.HttpResponse"], None]
 
 #: 图形验证码识别回调（唯一定义在 :mod:`gen4399._captcha`：
@@ -164,8 +167,14 @@ UNIFIED_SEND_REALNAME = True
 #: :mod:`._common`，与 :mod:`gen4399.login` 里的同名常量一致）
 from ._common import _LOGIN_COOKIE_NAMES  # noqa: E402,F401
 
-#: web 路径注册提交接口（POST，响应是 JSONP ``callback({...})``）
+#: web 路径注册页
+WEB_REG_PAGE_URL = "https://web.4399.com/user/reg.php"
+
+#: web 路径注册提交接口（GET，响应是 JSONP ``callback({...})``）
 WEB_REG_API = "https://web.4399.com/user/?_c=reg"
+
+#: web 路径提交前的用户名前置校验（浏览器的 ``validateUser`` 调用）
+WEB_VALIDATE_USER_API = "https://web.4399.com/user/?_c=reg&_a=checkUser"
 
 #: web 路径取密码加密 key 的接口
 WEB_CHECK_USER_API = "https://web.4399.com/user/?_c=login&_a=checkUser"
@@ -282,11 +291,13 @@ def submit_registration(
     """把准备好的注册数据真正提交到 4399（支持 ``web`` / ``unified``）。
 
     ==========  =====================================================
-    ``web``     ``GET user/?_c=login&_a=checkUser`` 取 encryptCode →
-                ``encode_4399``（DES）加密密码 → ``POST user/?_c=reg``
-                （JSONP 响应，按 ``state/code/msg`` 判定）；返回
-                ``code=200`` 时用 ``captcha`` 识别图形验证码、先调
-                ``verifyCode`` 校验，通过后带 ``chk_code`` 重提交
+    ``web``     ``GET user/reg.php`` → ``GET user/?_c=reg&_a=checkUser``
+                校验用户名 → ``GET user/?_c=login&_a=checkUser`` 取
+                encryptCode → ``encode_4399``（DES）加密密码 →
+                ``GET user/?_c=reg``（JSONP 响应，按 ``state/code/msg`` 判定）；
+                返回 ``code=200`` 时用 ``captcha`` 识别图形验证码、先调
+                ``verifyCode`` 校验，通过后重新取 encryptCode/重新加密，再带
+                ``chk_code`` 重提交
     ``unified`` ``GET regFrame.do`` 取隐藏域/会话 → 剔除
                 :data:`UNIFIED_DROP_FIELDS` → ``sec=1`` 时 AES 加密敏感
                 字段 → ``POST register.do``；服务端改渲染带验证码的表单
@@ -294,9 +305,10 @@ def submit_registration(
                 重提交
     ==========  =====================================================
 
-    注册 POST 本身不自动重试（``retry_policy`` 只作用于 GET）。除验证码重提交
-    （最多 ``captcha_attempts`` 轮）外，唯一额外的 POST 是限流退避重试
-    （``throttle_retries`` 默认 1 次，按 ``throttle_backoff`` 的 2 倍递增等待）。
+    注册请求本身不自动重试（``retry_policy`` 只作用于 GET，web 注册 GET 使用
+    ``get_once`` 单次发送）。除验证码重提交（最多 ``captcha_attempts`` 轮）外，
+    唯一额外的注册请求是限流退避重试（``throttle_retries`` 默认 1 次，按
+    ``throttle_backoff`` 的 2 倍递增等待）。
 
     Args:
         bundle: :func:`gen4399.prepare_registration` 的返回值（``path`` 为
@@ -304,9 +316,9 @@ def submit_registration(
         app_id: 业务方 appId，默认 ``u4399``（**仅 unified 使用**）。
         level: 注册等级，默认 4（**仅 unified 使用**）。
         timeout: 单次请求超时（秒）。
-        retry_policy: 只作用于 GET；注册 POST 永远单次尝试。
-        on_response: 可选的注册 POST 响应回调（``HttpResponse``），用于诊断；
-            不改变提交/判定行为。回调抛出的异常会向上传播（此时 POST 已发出）。
+        retry_policy: 只作用于 GET；注册请求永远单次尝试。
+        on_response: 可选的注册请求响应回调（``HttpResponse``），用于诊断；
+            不改变提交/判定行为。回调抛出的异常会向上传播（此时请求已发出）。
         captcha: 图形验证码识别回调（入参验证码图片原始字节，返回识别文本）。
             **两条路径都会调用**：web 在服务端返回 ``code=200`` 时用，
             unified 在服务端重渲染带 ``inputCaptcha`` 的表单时用；不传则停在
@@ -333,7 +345,7 @@ def submit_registration(
         SubmitError: 路径不是 ``web`` / ``unified``。
         TypeError / ValueError: 参数不合法（含 ``throttle_retries`` /
             ``throttle_backoff`` 为负或类型不对）。
-        RemoteError 子类: GET/POST 网络失败（注册 POST 不会自动重试）。
+        RemoteError 子类: GET/POST 网络失败（注册请求不会自动重试）。
 
     Examples:
         >>> from gen4399 import RegistrationProfile, prepare_registration

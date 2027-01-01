@@ -9,9 +9,10 @@
 
 - **准备与提交分离**：库不会自行提交；`prepare_registration()` 只准备数据。
   显式调用 `submit_registration()`，或运行 `gen4399 submit` / `gen4399 batch` /
-  `scripts/make_account.py`，都会直接发送注册 POST；调用前请确认身份与协议。
+  `scripts/make_account.py`，都会直接发送注册请求；调用前请确认身份与协议。
 - **支持 `web` / `unified` 两条路径**：`unified` 提交 `POST /ptlogin/register.do`，
-  `web` 提交 `POST /user/?_c=reg`（web.4399.com）。两者都需显式调用或运行对应命令。
+  `web` 提交 `GET /user/?_c=reg`（web.4399.com，JSONP，字段走 query）。两者都需
+  显式调用或运行对应命令。
 - **图形验证码**：两条路径都按协议流程处理；库内置 60×30 模板识别器
   （`matcher_captcha_solver()`）与 web 150×45 自学习字库
   （`learning_captcha_solver()`），另外提供人工输入、外部命令、OCR 自动回退等
@@ -27,8 +28,9 @@
 - 身份信息默认只在内存中使用；只有显式调用 `load_profiles` / 传 `--profile-file`
   才会读取文件。只有显式真实提交时，字段才会发往 4399 官方端点，不经过任何第三方
   服务器（除非配置了代理）。
-- 真实提交会联网：`unified` 先 GET 注册表单页，`web` 先 GET `checkUser`，随后发送
-  注册 POST。`prepare_registration()` 默认也会联网查重（`verify_username=True`），
+- 真实提交会联网：`unified` 先 GET 注册表单页，`web` 先 GET 注册页、校验用户名并
+  取 `encryptCode`，随后发送注册请求（`web` 为 GET，`unified` 为 POST）。
+  `prepare_registration()` 默认也会联网查重（`verify_username=True`），
   可用 `verify_username=False` 或 `--offline` 跳过查重；完全离线环境无法完成提交。
 - 日志与错误信息**尽量**脱敏，但存在明确边界，见下一节。
 
@@ -90,13 +92,15 @@
 4. **PII 流向**：真实提交只把字段发往 4399 官方端点（`ptlogin.4399.com` /
    `web.4399.com`）。`unified` 的 AES 口令 `lzYW5qaXVqa` 与 `web` 的 DES 算法/
    `encryptCode` 都公开在前端 JS 中，**都不构成机密性保护**，只是协议要求；
-   `web` 的 `true_name`/`sfz` 更是明文（HTTPS body）。`unified` 把姓名/身份证也与
-   密码一起 AES 加密（4 个字段）；更在意 PII 时优先用 `unified`。
+   `web` 的 `true_name`/`sfz` 更是明文，且现在随注册 GET 放在 URL query 中
+   （可能进入代理/访问日志）。`unified` 把姓名/身份证也与密码一起 AES 加密
+   （4 个字段）；更在意 PII 时优先用 `unified`。
 5. **提交前先核对**：库不会自动提交，`prepare_registration()` / `gen4399 prepare` /
-   `form build` 只准备、不发送注册 POST。提交前先核对端点、字段与加密开关
-   （`unified` 看 `sec`，`web` 看 `encryptCode`/DES 字段），调用即发送注册 POST。
-6. **POST 不自动重试**：超时后服务端可能已建号；请先尝试登录确认，不要立即重跑。
-   唯一例外是 `kind="throttled"`（服务端明确限流、不会建号），此时
+   `form build` 只准备、不发送注册请求。提交前先核对端点、字段与加密开关
+   （`unified` 看 `sec`，`web` 看 `encryptCode`/DES 字段），调用即发送注册请求。
+6. **注册请求不自动重试**：`web` 注册 GET 用 `RemoteSession.get_once()` 单次发送，
+   `unified` 注册 POST 也只尝试一次。超时后服务端可能已建号；请先尝试登录确认，
+   不要立即重跑。唯一例外是 `kind="throttled"`（服务端明确限流、不会建号），此时
    `submit_registration` 默认整体退避重试 1 次；可传 `throttle_retries=0` 关闭。
 7. **成功判定仍可能出错**：两条路径的判定都是启发式的；项目历史记录（2026-11-08）
    中两条路径都曾建号成功，但那只是当时的历史记录，不是当前保证。请以登录

@@ -16,6 +16,7 @@ import os
 import stat
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -49,11 +50,12 @@ WEB_SUCCESS = 'cb({"state":true,"validateState":"2"})'
 
 
 class FakeSession:
-    """假 4399 会话：unified 返回 form + 成功页；web 返回 JSONP。"""
+    """假 4399 会话：unified 用 POST、web 用 GET（注册字段在 query）。"""
 
     unified_post_body = UNIFIED_SUCCESS
-    web_post_body = WEB_SUCCESS
+    web_reg_body = WEB_SUCCESS
     last_post: dict = {}
+    last_web_get: dict = {}
     instances: list["FakeSession"] = []
 
     def __init__(self, **kwargs) -> None:
@@ -65,14 +67,24 @@ class FakeSession:
             body = REG_FORM
         elif "_c=login" in url and "_a=checkUser" in url:
             body = 'cb({"state":false,"data":"5c43e3"})'
+        elif "_c=reg" in url and "_a=checkUser" in url:
+            # 注册前的用户名校验（浏览器 validateUser）
+            body = 'cb({"state":true})'
+        elif "_c=reg" in url and "_a=" not in url:
+            # web 注册 GET：字段在 query，不再走 POST
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            FakeSession.last_web_get = {k: v[0] for k, v in query.items()}
+            return _http.HttpResponse(200, url, {}, self.web_reg_body)
         else:
             body = "<html></html>"
         return _http.HttpResponse(200, url, {}, body)
 
+    def get_once(self, url: str) -> "_http.HttpResponse":
+        """生产代码对 web 注册 GET 优先走 get_once；这里委托给 get。"""
+        return self.get(url)
+
     def post(self, url: str, data) -> "_http.HttpResponse":
         FakeSession.last_post = dict(data)
-        if "_c=reg" in url:
-            return _http.HttpResponse(200, url, {}, self.web_post_body)
         if "isAutoRegSuccess=true" in self.unified_post_body:
             self.cookies["Pauth"] = "mock"
         return _http.HttpResponse(200, url, {}, self.unified_post_body)
@@ -94,9 +106,10 @@ class MakeAccountE2E(unittest.TestCase):
         self.addCleanup(os.chdir, self.old_cwd)
         Path("sfz.txt").write_text("张三|" + VALID_ID + "\n", encoding="utf-8")
         FakeSession.last_post = {}
+        FakeSession.last_web_get = {}
         FakeSession.instances = []
         FakeSession.unified_post_body = UNIFIED_SUCCESS
-        FakeSession.web_post_body = WEB_SUCCESS
+        FakeSession.web_reg_body = WEB_SUCCESS
         p = mock.patch.object(_http, "RemoteSession", FakeSession)
         p.start()
         self.addCleanup(p.stop)
@@ -137,9 +150,15 @@ class MakeAccountE2E(unittest.TestCase):
             data["result"]["encrypted_fields"],
             ["login_password", "relogin_pwd"],
         )
-        self.assertEqual(FakeSession.last_post["encrypt"], "1")
-        self.assertEqual(FakeSession.last_post["cid"], "3000")
-        self.assertTrue(FakeSession.last_post["login_password"].startswith("0x"))
+        # 真实组装出的注册 GET 字段（在 query 里，不再有 POST 体）
+        self.assertEqual(FakeSession.last_web_get["encrypt"], "1")
+        self.assertEqual(FakeSession.last_web_get["cid"], "3000")
+        self.assertTrue(
+            FakeSession.last_web_get["login_password"].startswith("0x")
+        )
+        self.assertIn(
+            "jsoncallback", FakeSession.last_web_get
+        )
         self.assertEqual(len(json.loads(
             Path("accounts.json").read_text(encoding="utf-8")
         )), 1)

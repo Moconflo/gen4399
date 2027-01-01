@@ -633,6 +633,18 @@ class RemoteSession:
         """
         return self._request_with_retry(url)
 
+    def get_once(self, url: str) -> HttpResponse:
+        """HTTP GET，**只尝试一次**；任何失败直接抛出。
+
+        用于 web 注册这种「调用即可能建号」的 GET 请求，避免网络超时后自动
+        重试造成重复提交。普通只读 GET 仍应使用 :meth:`get`。
+
+        Raises:
+            RemoteTimeoutError / RemoteHTTPError / RemoteError: 请求失败。
+        """
+        logger.debug("GET %s (single attempt)", _safe_url(url))
+        return self._open_once("GET", url)
+
     def post(self, url: str, data: Mapping[str, str]) -> HttpResponse:
         """HTTP POST 表单；**只尝试一次**，任何失败直接抛出。
 

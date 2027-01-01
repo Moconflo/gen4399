@@ -5,21 +5,31 @@
 表单字段/加密/结果判定（success、rejected、captcha、throttled、unknown）、
 成功后账号复核与响应回调、PII 脱敏、错误传播、辅助函数与代理脱敏，以及
 202 限流时的自动退避重试。``submit_registration`` 调用即提交（没有 dry-run
-模式），所有用例都让假会话的 POST 返回受控响应，不联网、不建号。
+模式），所有用例都由假会话的受控响应驱动：unified 的注册是 POST，web 的注册
+是 GET（字段在 query）；不联网、不建号。
 """
 
 import json
 import unittest
+import urllib.parse
 from unittest import mock
 
 from gen4399._aes import decrypt_aes
 from gen4399._des import encode_4399
 from gen4399.registration import RegistrationBundle, prepare_registration
 from gen4399.forms import RegistrationProfile
-from gen4399.remote import DEFAULT_TIMEOUT, RemoteError, RetryPolicy
+from gen4399.remote import (
+    DEFAULT_TIMEOUT,
+    RemoteError,
+    RemoteParseError,
+    RetryPolicy,
+)
 from gen4399.remote import _http
 from gen4399.submit import (
+    WEB_CHECK_USER_API,
     WEB_REG_API,
+    WEB_REG_PAGE_URL,
+    WEB_VALIDATE_USER_API,
     SubmitError,
     SubmitResult,
     _extract_error_message,
@@ -74,9 +84,20 @@ THROTTLE_HTML = "<html><body>请稍后再试~</body></html>"
 
 
 class FakeSession:
-    """替身 RemoteSession：记录 GET/POST，可按测试注入响应与 Cookie。"""
+    """替身 RemoteSession：记录 GET/POST，可按测试注入响应与 Cookie。
+
+    * ``get()``：先按 :attr:`get_routes` 的前缀顺序匹配，未命中时用
+      :attr:`get_response`；命中带 ``jsoncallback=gen4399reg_`` 的注册 GET 时
+      把 :attr:`reg_cookies` 写入会话。
+    * ``get_once()``：web 注册 GET 会优先调用它（保证不自动重试），这里委托
+      给 :meth:`get` 以沿用路由与记录。
+    * ``post()``：unified 注册仍走 POST，按 :attr:`post_response` /
+      :attr:`post_cookies` 返回受控响应。
+    """
 
     get_response = None
+    get_routes: list = []
+    reg_cookies: dict[str, str] = {}
     post_response = None
     post_cookies: dict[str, str] = {}
     instances: list["FakeSession"] = []
@@ -86,15 +107,26 @@ class FakeSession:
         self.policy = policy
         self.cookies: dict[str, str] = {}
         self.get_calls: list[str] = []
+        self.get_once_calls: list[str] = []
         self.post_calls: list[tuple[str, dict[str, str]]] = []
         FakeSession.instances.append(self)
 
     def get(self, url: str):
         self.get_calls.append(url)
+        if "jsoncallback=gen4399reg_" in url:
+            self.cookies.update(FakeSession.reg_cookies)
         response = self.get_response
+        for prefix, candidate in FakeSession.get_routes:
+            if url.startswith(prefix):
+                response = candidate
+                break
         if isinstance(response, Exception):
             raise response
         return response
+
+    def get_once(self, url: str):
+        self.get_once_calls.append(url)
+        return self.get(url)
 
     def post(self, url: str, data):
         self.post_calls.append((url, dict(data)))
@@ -114,6 +146,8 @@ def response(body: str, *, status: int = 200, url: str = ENDPOINT):
 class SubmitTestBase(unittest.TestCase):
     def setUp(self):
         FakeSession.instances = []
+        FakeSession.get_routes = []
+        FakeSession.reg_cookies = {}
         FakeSession.post_cookies = {}
         self.session_patch = mock.patch(
             "gen4399.submit._http.RemoteSession", FakeSession
@@ -539,20 +573,69 @@ class TestClassify(SubmitTestBase):
 
 
 class TestWebSubmit(SubmitTestBase):
+    """web 路径：注册页 → 用户名校验 → checkUser 取 key → GET JSONP 注册。"""
+
     def setUp(self):
         super().setUp()
         self.web_bundle = prepare_registration(
             PROFILE, path="web", verify_username=False
         )
-        FakeSession.get_response = response(
-            'cb_1({"state":false,"data":"5c43e3"})'
+        FakeSession.get_response = response("")
+        FakeSession.get_routes = [
+            (WEB_REG_PAGE_URL, response("<html></html>", url=WEB_REG_PAGE_URL)),
+            (
+                WEB_VALIDATE_USER_API,
+                response(
+                    'gen4399val_test({"state":true})',
+                    url=WEB_VALIDATE_USER_API,
+                ),
+            ),
+            (
+                WEB_CHECK_USER_API,
+                response(
+                    'cb_1({"state":false,"data":"5c43e3"})',
+                    url=WEB_CHECK_USER_API,
+                ),
+            ),
+            (
+                WEB_REG_API,
+                response(
+                    'cb_2({"state":true,"validateState":"2"})',
+                    url=WEB_REG_API,
+                ),
+            ),
+        ]
+
+    def set_route(self, prefix, body):
+        """替换某个 GET 前缀的响应；``body`` 也可以是异常实例。"""
+        FakeSession.get_routes = [
+            (
+                (p, body if isinstance(body, Exception) else response(body, url=p))
+                if p == prefix
+                else (p, r)
+            )
+            for p, r in FakeSession.get_routes
+        ]
+
+    def set_reg_response(self, body):
+        self.set_route(WEB_REG_API, body)
+
+    def registration_params(self):
+        """返回首次注册 GET 的 URL 与解析后的 query 字段。"""
+        url = next(
+            u
+            for u in self.session.get_calls
+            if "jsoncallback=gen4399reg_" in u
         )
-        FakeSession.post_response = response(
-            'cb_2({"state":true,"validateState":"2"})'
-        )
+        return url, {
+            k: v[0]
+            for k, v in urllib.parse.parse_qs(
+                urllib.parse.urlsplit(url).query
+            ).items()
+        }
 
     def test_call_submits(self):
-        """web 路径同样调用即提交：直接 POST 并返回受控成功结果。"""
+        """web 路径调用即提交：先校验用户名，再用 GET JSONP 注册。"""
         result = submit_registration(self.web_bundle)
         self.assertEqual(result.kind, "success")
         self.assertTrue(result.ok)
@@ -562,20 +645,25 @@ class TestWebSubmit(SubmitTestBase):
         self.assertEqual(result.encrypted_fields,
                          ("login_password", "relogin_pwd"))
         self.assertIn("login_name", result.field_names)
-        self.assertTrue(self.session.get_calls[0].startswith(
-            "https://web.4399.com/user/?_c=login&_a=checkUser&"
-        ))
-        self.assertIn("user=" + self.web_bundle.username,
-                      self.session.get_calls[0])
-        self.assertEqual(len(self.session.post_calls), 1)
-        self.assertTrue(self.session.post_calls[0][0].startswith(WEB_REG_API))
+        calls = self.session.get_calls
+        self.assertTrue(calls[0].startswith(WEB_REG_PAGE_URL))
+        self.assertTrue(calls[1].startswith(WEB_VALIDATE_USER_API + "&"))
+        self.assertIn("type=user", calls[1])
+        self.assertIn("user=" + self.web_bundle.username, calls[1])
+        self.assertTrue(calls[2].startswith(WEB_CHECK_USER_API + "&"))
+        self.assertIn("user=" + self.web_bundle.username, calls[2])
+        self.assertTrue(calls[3].startswith(WEB_REG_API + "&"))
+        self.assertIn("jsoncallback=gen4399reg_", calls[3])
+        # 注册改为 GET，不再发 POST；注册 GET 走 get_once（单次尝试）
+        self.assertEqual(self.session.post_calls, [])
+        self.assertEqual(self.session.get_once_calls, [calls[3]])
         self.assertNotIn(self.web_bundle.password,
                          json.dumps(result.to_dict()))
 
     def test_payload_and_password_encryption(self):
         submit_registration(self.web_bundle)
-        url, data = self.session.post_calls[0]
-        self.assertTrue(url.startswith(WEB_REG_API))
+        url, data = self.registration_params()
+        self.assertTrue(url.startswith(WEB_REG_API + "&"))
         self.assertIn("jsoncallback=gen4399reg_", url)
         self.assertEqual(data["cid"], "3000")
         self.assertEqual(data["login_name"], self.web_bundle.username)
@@ -589,6 +677,24 @@ class TestWebSubmit(SubmitTestBase):
         self.assertTrue(data["login_password"].startswith("0x"))
         self.assertNotEqual(data["login_password"], self.web_bundle.password)
 
+    def test_validate_failure_is_rejected(self):
+        """用户名校验 state=false：直接 rejected，endpoint 是校验接口。"""
+        self.set_route(
+            WEB_VALIDATE_USER_API,
+            'gen4399val_test({"state":false,"msg":"用户名已存在"})',
+        )
+        result = submit_registration(self.web_bundle)
+        self.assertEqual(result.kind, "rejected")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.endpoint, WEB_VALIDATE_USER_API)
+        self.assertIn("用户名已存在", result.message)
+        # 没有走到取 encryptCode / 注册 GET
+        self.assertEqual(self.session.get_once_calls, [])
+        self.assertFalse(any(
+            "jsoncallback=gen4399reg_" in u
+            for u in self.session.get_calls
+        ))
+
     def test_success_state(self):
         result = submit_registration(self.web_bundle)
         self.assertEqual(result.kind, "success")
@@ -597,15 +703,13 @@ class TestWebSubmit(SubmitTestBase):
         self.assertEqual(result.http_status, 200)
 
     def test_success_validate_state_note(self):
-        FakeSession.post_response = response(
-            'cb({"state":true,"validateState":"3"})'
-        )
+        self.set_reg_response('cb({"state":true,"validateState":"3"})')
         result = submit_registration(self.web_bundle)
         self.assertEqual(result.kind, "success")
         self.assertIn("validateState=3", result.message)
 
     def test_rejected(self):
-        FakeSession.post_response = response(
+        self.set_reg_response(
             'cb({"state":false,"code":100,"msg":"用户名已被注册"})'
         )
         result = submit_registration(self.web_bundle)
@@ -615,7 +719,7 @@ class TestWebSubmit(SubmitTestBase):
     def test_captcha_codes(self):
         for code in (200, 360):
             with self.subTest(code=code):
-                FakeSession.post_response = response(
+                self.set_reg_response(
                     'cb({"state":false,"code":%d,"msg":"请验证"})' % code
                 )
                 result = submit_registration(self.web_bundle)
@@ -623,30 +727,30 @@ class TestWebSubmit(SubmitTestBase):
                 self.assertIn("验证码", result.message)
 
     def test_unknown_non_jsonp_response(self):
-        FakeSession.post_response = response("<html>error page</html>")
+        self.set_reg_response("<html>error page</html>")
         result = submit_registration(self.web_bundle)
         self.assertEqual(result.kind, "unknown")
         self.assertIn("无法解析", result.message)
 
     def test_success_by_login_cookie(self):
-        FakeSession.post_cookies = {"Pauth": "secret"}
-        FakeSession.post_response = response('cb({"state":false})')
+        FakeSession.reg_cookies = {"Pauth": "secret"}
+        self.set_reg_response('cb({"state":false})')
         result = submit_registration(self.web_bundle)
         self.assertEqual(result.kind, "success")
         self.assertEqual(result.login_cookies, ("Pauth",))
 
     def test_check_user_missing_data(self):
-        FakeSession.get_response = response('cb({"state":false})')
-        with self.assertRaises(Exception):
+        self.set_route(WEB_CHECK_USER_API, 'cb({"state":false})')
+        with self.assertRaises(RemoteParseError):
             submit_registration(self.web_bundle)
 
     def test_check_user_bad_jsonp(self):
-        FakeSession.get_response = response("<html>challenge</html>")
-        with self.assertRaises(Exception):
+        self.set_route(WEB_CHECK_USER_API, "<html>challenge</html>")
+        with self.assertRaises(RemoteParseError):
             submit_registration(self.web_bundle)
 
     def test_message_redacts_pii(self):
-        FakeSession.post_response = response(
+        self.set_reg_response(
             'cb({"state":false,"code":100,'
             f'"msg":"身份证号 {VALID_ID} 格式错误"}})'
         )
@@ -655,10 +759,11 @@ class TestWebSubmit(SubmitTestBase):
         self.assertNotIn(VALID_ID, result.message)
         self.assertIn("***", result.message)
 
-    def test_post_error_propagates(self):
-        FakeSession.post_response = RemoteError("boom")
+    def test_reg_get_error_propagates(self):
+        self.set_route(WEB_REG_API, RemoteError("boom"))
         with self.assertRaises(RemoteError):
             submit_registration(self.web_bundle)
+        self.assertEqual(len(self.session.get_once_calls), 1)
 
 
 class TestResponseHook(SubmitTestBase):
@@ -670,11 +775,21 @@ class TestResponseHook(SubmitTestBase):
         self.assertIn("isAutoRegSuccess", seen[0].body)
 
     def test_web_hook_receives_response(self):
+        """on_response 收到的是 web 注册 GET 的响应（不是用户名校验/取 key）。"""
         web = prepare_registration(PROFILE, path="web", verify_username=False)
-        FakeSession.get_response = response(
-            'cb({"state":false,"data":"5c43e3"})'
-        )
-        FakeSession.post_response = response('cb({"state":true})')
+        FakeSession.get_response = response("")
+        FakeSession.get_routes = [
+            (WEB_REG_PAGE_URL, response("<html></html>")),
+            (
+                WEB_VALIDATE_USER_API,
+                response('gen4399val_test({"state":true})'),
+            ),
+            (
+                WEB_CHECK_USER_API,
+                response('cb_1({"state":false,"data":"5c43e3"})'),
+            ),
+            (WEB_REG_API, response('cb({"state":true})')),
+        ]
         seen = []
         submit_registration(web, on_response=seen.append)
         self.assertEqual(len(seen), 1)

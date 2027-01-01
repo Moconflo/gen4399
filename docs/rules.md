@@ -86,8 +86,10 @@ RULE_KEYWORDS = ("CheakPWD", "CheakUsername", "6~20", "字母和数字")
 | unified 注册表单 / 分配账号 | `GET https://ptlogin.4399.com/ptlogin/regFrame.do` |
 | unified 提交 | `POST https://ptlogin.4399.com/ptlogin/register.do`（表单 `action`，以页面为准） |
 | 用户名查重 | `GET https://ptlogin.4399.com/ptlogin/isExist.do` |
+| web 注册页 | `GET https://web.4399.com/user/reg.php` |
+| web 用户名前置校验 | `GET https://web.4399.com/user/?_c=reg&_a=checkUser&type=user` |
 | web 取密码 key | `GET https://web.4399.com/user/?_c=login&_a=checkUser` |
-| web 提交 | `POST https://web.4399.com/user/?_c=reg` |
+| web 提交 | `GET https://web.4399.com/user/?_c=reg`（JSONP，字段在 query） |
 | web 图形验证码 | `GET https://web.4399.com/util/?_c=code&t=reg` |
 | web 验证码校验 | `GET https://web.4399.com/user/?_c=reg&_a=verifyCode` |
 | unified 图形验证码 | `GET https://ptlogin.4399.com/ptlogin/captcha.do?captchaId=…` |
@@ -131,19 +133,29 @@ GET regFrame.do?…                       # 下发 Cookie，返回 <form> + hidd
 ### web
 
 ```
-GET checkUser?user=<username>            # JSONP {state, data}，data = encryptCode
+GET user/reg.php                         # 加载注册页（RemoteError 忽略）
+  → GET user/?_c=reg&_a=checkUser&type=user&user=<username>&jsoncallback=<cb>&_=<ms>
+      # 提交前用户名校验：state=true 才继续；否则 kind="rejected"
+  → GET user/?_c=login&_a=checkUser&user=<username>&jsoncallback=<cb>&_=<ms>
+      # JSONP {state, data}，data = encryptCode
   → encode_4399(password, encryptCode)   # DES/3DES-ECB + NUL 补齐 + "0x"+hex
-  → POST user/?_c=reg&jsoncallback=<cb>
+  → GET user/?_c=reg&jsoncallback=<cb>&<query>
      cid=3000 / login_name / login_password / relogin_pwd / qq /
      true_name / sfz / encrypt=1
   → 解析 JSONP {state, code, msg, validateState}
   → code=200 且提供了 captcha 回调：
-      GET /util/?_c=code&t=reg → 识别 → GET verifyCode → 带 chk_code 重提交
+      GET /util/?_c=code&t=reg → 识别 → GET verifyCode
+      → 重新 GET checkUser 取 encryptCode → 重新 encode_4399
+      → 带 chk_code 的 GET 重提交
 ```
 
 - 字段数：首次提交 8 个（不含 `chk_code`）；验证码重提交额外带 `chk_code`。
 - 密码字段用 `encode_4399()`（`gen4399/_des.py`）加密；`true_name`/`sfz` 是明文
-  HTTPS body。
+  **GET query（URL）**，可能进入日志。
+- 用户名校验失败返回 `kind="rejected"`、`endpoint=WEB_VALIDATE_USER_API`，
+  `field_names` / `encrypted_fields` 为空，且不会发送注册 GET。
+- 注册 GET 用 `RemoteSession.get_once()` 单次发送；reg.php、用户名校验、
+  encryptCode、验证码图与 verifyCode 等普通 GET 仍按 GET 策略重试。
 - 判定（`_classify_web_response()`）：`state=true` → `success`；
   `code=200` → `captcha`（可重试）；`code=360` → `captcha`（手机验证码，不自动处理）；
   限流 `msg` → `throttled`；其它 `msg` → `rejected`；登录 Cookie → `success`；

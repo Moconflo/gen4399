@@ -1,7 +1,7 @@
 # gen4399 项目全貌与架构说明（3.31.2）
 
 - **对象**：`gen4399` 包（当前 `__version__ = "3.31.2"`），仓库只保留纯 Python 实现；
-  运行时要求 Python >= 3.15。
+  运行时要求 Python >= 3.14。
 - **内容**：项目定位与边界、仓库地图、模块职责、4399 规则快照、关键数据流、
   工程配置、PII 治理现状与已知限制。
 - **事实来源**：当前源码与配置文件（`gen4399/`、`scripts/`、`tests/`、`pyproject.toml`、
@@ -29,7 +29,7 @@ gen4399 是一个**零运行时依赖**（只用标准库）的 Python 工具库
    生成密码 → 整表校验 → 组装表单字段」串起来；
 5. **真实提交**：`submit_registration()` / `gen4399 submit` 支持 `web` 与 `unified`；
    库不会自行提交，但显式调用 API 或运行 submit/batch/make_account 命令即发送注册
-   POST；
+   请求（web 用 GET，unified 用 POST）；
 6. **协议加密与验证码**：纯标准库实现 CryptoJS 兼容 AES-256-CBC 与 web 页面的
    DES/3DES；内置 60×30 模板识别器、web 150×45 自学习字库，以及人工/外部命令/
    自动回退回调；
@@ -38,7 +38,7 @@ gen4399 是一个**零运行时依赖**（只用标准库）的 Python 工具库
 
 > **核心边界**：库不会自行提交注册；`prepare_registration()` 只准备数据。显式调用
 > `submit_registration()`，或运行 `cli` 的 `submit` / `batch` / `make_account.py`，
-> 都会直接发送注册 POST。图形验证码由调用方回调
+> 都会直接发送注册请求。图形验证码由调用方回调
 > 或库内置识别器处理，仍按协议流程执行，不绕过风控。只应使用本人真实身份。
 
 ---
@@ -47,7 +47,7 @@ gen4399 是一个**零运行时依赖**（只用标准库）的 Python 工具库
 
 | 做 | 不做（刻意） |
 |---|---|
-| 生成合规密码/用户名（可带前后缀、自定义字符集、去重批量） | 不自动提交注册：库不会自行发 POST，只有显式调用 `submit_registration()` 或运行 submit/batch/make_account 才发 POST |
+| 生成合规密码/用户名（可带前后缀、自定义字符集、去重批量） | 不自动提交注册：库不会自行发请求，只有显式调用 `submit_registration()` 或运行 submit/batch/make_account 才发注册请求 |
 | 校验密码/用户名并给出机器可读违规码 | 不提供密码「预校验」接口（4399 没有，只有提交时校验） |
 | 封装 `regFrame.do` / `isExist.do` 两个公开 GET 接口，以及 `register.do` / `web user/?_c=reg` 提交 | 不自动填写浏览器、不驱动浏览器（无 Selenium 等依赖） |
 | 定义两条注册路径的表单字段并做本地整表校验 | 不把身份信息发送到除 4399 官方接口以外的服务器（显式配置代理除外） |
@@ -57,8 +57,9 @@ gen4399 是一个**零运行时依赖**（只用标准库）的 Python 工具库
 | 登录、批量编排、账号文件运维、代理池 | 不保存 Cookie 值到结果对象；不把密码写进日志/结果 |
 
 **合规声明**：`README.md` / `SECURITY.md` 都声明了「仅限本人真实身份、遵守 4399
-用户协议、不要批量注册他人账号」；注册 POST 单次尝试（限流明确表示未建号时才整体
-重试）；测试与文档中的身份证号是合成测试夹具。
+用户协议、不要批量注册他人账号」；注册请求不自动重试（web 注册 GET 用 `get_once()`、
+unified 注册 POST 单次；限流明确表示未建号时才整体重试）；测试与文档中的身份证号是
+合成测试夹具。
 
 ---
 
@@ -114,8 +115,8 @@ gen4399/
 │   ├── faq.md                    # 常见问题
 │   ├── project-overview.md       # 本文件
 │   └── notes/                    # 早期自审记录（历史）
-├── .github/workflows/ci.yml      # 3.15 矩阵 × ruff / mypy / pytest / coverage / doctest / build
-├── .github/workflows/python.yml  # 3.15 测试 + 离线自检
+├── .github/workflows/ci.yml      # 3.14 矩阵 × ruff / mypy / pytest / coverage / doctest / build
+├── .github/workflows/python.yml  # 3.14 测试 + 离线自检
 ├── pyproject.toml                # 版本单一来源、依赖与工具配置
 ├── README.md / CHANGELOG.md / SECURITY.md / CONTRIBUTING.md / LICENSE
 └── （本地，不入库）accounts.json / sfz.txt / registration-response-*.html 等
@@ -172,15 +173,15 @@ config ──→ submit
 | | `web` | `unified` |
 |---|---|---|
 | 注册页 | `https://web.4399.com/user/reg.php` | `https://u.4399.com/register.html` |
-| 提交地址 | `POST /user/?_c=reg` | `POST /ptlogin/register.do` |
+| 提交地址 | `GET /user/?_c=reg`（JSONP；字段在 query） | `POST /ptlogin/register.do` |
 | 表单定义字段数 | 8 | 15 |
-| 实际 POST 字段数 | 8（不含 `chk_code`） | 历史抓包字段集下 21（不实名）/ 23（默认含实名），以服务端 hidden 为准 |
+| 实际提交字段数 | 8（不含 `chk_code`） | 历史抓包字段集下 21（不实名）/ 23（默认含实名），以服务端 hidden 为准 |
 | 字段组装 | `build_registration_fields()` | 同左 |
 
-> `Forms` 的字段定义包含 `agree` / `reg_eula_agree` 等页面控件；实际 POST payload
+> `Forms` 的字段定义包含 `agree` / `reg_eula_agree` 等页面控件；实际注册请求 payload
 > 由 `submit/web.py` 与 `submit/__init__.py::_build_payload()` 各自组装，二者字段集
 > 不完全相同。`RegistrationBundle.fields` 是表单字段集合（`build_registration_fields()`），
-> 不是 POST payload；`SubmitResult.field_names` 才是实际提交字段名。
+> 不是注册请求 payload；`SubmitResult.field_names` 才是实际提交字段名。
 
 ---
 
@@ -265,8 +266,9 @@ mode=0o600)` / `as_text(show_pii=False)`。
 - **传输层 `_http.py`**：标准库 `urllib.request`；默认 UA/Referer/Accept-Language；
   默认 10 秒超时；响应最多读 512 KiB（静默截断）、`utf-8 errors="replace"`。
 - `RemoteSession`（`RemoteSession` + `HTTPCookieProcessor(CookieJar)`）把 GET/POST
-  串在同一会话；`cookies` 属性返回 `name -> value` 快照。**GET 按 `RetryPolicy`
-  重试，POST 永远单次**（失败直接抛 `Remote*Error`，防重复注册）。
+  串在同一会话；`cookies` 属性返回 `name -> value` 快照。**普通 GET 按 `RetryPolicy`
+  重试，POST 永远单次**（失败直接抛 `Remote*Error`，防重复注册）；web 的注册 GET 走
+  `get_once()`，同样只尝试一次。
 - `HttpResponse(status/url/headers/body/raw/is_binary)`；
   `parse_registration_form(html) -> RegFormSnapshot`（`<form action>`、全部 hidden
   域、`sec`、`j-username` 预填、`inputCaptcha` 探测；容忍属性顺序/单双引号/跨行/
@@ -314,19 +316,23 @@ mode=0o600)` / `as_text(show_pii=False)`。
     throttle_backoff=20.0) -> SubmitResult`；调用即提交；路径不合法抛 `SubmitError`。
   - 常量：`ENCRYPTED_FIELDS = ("password","passwordveri","realname","idcard")`；
     `UNIFIED_DROP_FIELDS`（13 个）；`UNIFIED_SEND_REALNAME = True`；
-    `WEB_REG_API` / `WEB_CHECK_USER_API` / `WEB_CAPTCHA_API` /
-    `WEB_VERIFY_CODE_API` / `UNIFIED_CAPTCHA_API` / `VERIFY_URL`。
+    `WEB_REG_API` / `WEB_VALIDATE_USER_API` / `WEB_CHECK_USER_API` /
+    `WEB_CAPTCHA_API` / `WEB_VERIFY_CODE_API` / `WEB_REG_PAGE_URL` /
+    `UNIFIED_CAPTCHA_API` / `VERIFY_URL`。
   - `_build_payload()`：以 hidden 为基线 → 剔除 13 个字段 → 覆盖
     `username/password/passwordveri`（默认再加 `realname/idcard`）→ 写
     `appId/level/sec`（`regMode` 缺失时补）；`sec=="1"` 时按 `ENCRYPTED_FIELDS`
     顺序加密实际存在的字段。
   - **限流**：`submit_registration` 对 `kind="throttled"` 做整体退避重试
-    （`throttle_retries+1` 次尝试，`throttle_backoff * 2**attempt`）。其它网络错误
-    不会重试注册 POST。
-- **`submit/web.py`**：GET checkUser 取 key → `encode_4399()` 加密两个密码字段 →
-  POST `user/?_c=reg`（JSONP）→ 判定；`code=200` 且传了 `captcha` 时循环
-  「取图 → 识别 → verifyCode → 带 `chk_code` 重提交」，最多 `captcha_attempts` 轮；
-  识别空串跳过 verifyCode。成功后 `verify=True` 时用同会话复核账号。
+    （`throttle_retries+1` 次尝试，`throttle_backoff * 2**attempt`）。注册请求本身
+    不自动重试（web 注册 GET 用 `get_once()`，unified 注册 POST 单次）。
+- **`submit/web.py`**：GET `reg.php` → GET `_c=reg&_a=checkUser&type=user`
+  做提交前用户名校验（`state=false` 返回 `kind="rejected"`、`endpoint` 为校验接口）
+  → GET `_c=login&_a=checkUser` 取 key → `encode_4399()` 加密两个密码字段 →
+  GET `user/?_c=reg&jsoncallback=<cb>&<query>`（JSONP，字段在 query）→ 判定；
+  `code=200` 且传了 `captcha` 时循环「取图 → 识别 → verifyCode → **重新取
+  encryptCode、重新加密** → 带 `chk_code` GET 重提交」，最多 `captcha_attempts`
+  轮；识别空串跳过 verifyCode。成功后 `verify=True` 时用同会话复核账号。
 - **`submit/unified.py`**：GET regFrame → 解析表单 → 过滤 hidden → 组装/加密 →
   POST `form.action` → 判定；响应页带 `captchaId` 时按上文流程取图、识别、带
   `inputCaptcha`（回退 `fCaptcha`）重提交；成功后复核账号。
@@ -458,7 +464,7 @@ RegistrationProfile(realname, idcard, qq)
         │
         ├── as_text()           # 照着填的清单（默认遮身份证/密码/姓名/QQ）
         ├── to_dict()/save()    # JSON（save 默认打码 + 0600；to_dict 默认含明文）
-        ├── submit_registration(bundle)   # 显式提交（调用即发注册 POST）
+        ├── submit_registration(bundle)   # 显式提交（调用即发注册请求）
         └── 或用户自己打开 bundle.url 在浏览器手动提交
 ```
 
@@ -485,18 +491,24 @@ submit_registration(bundle)
         │        └─ 成功且 verify=True：同会话 GET u.4399.com 复核      │
         └── path == "web" ──────────────────────────────────────────────┤
              RemoteSession (CookieJar)                                  │
+              ├─ GET user/reg.php（RemoteError 忽略）                            │
+              ├─ GET user/?_c=reg&_a=checkUser&type=user&user=<登录名>   │
+              │    └─ state=false → SubmitResult(kind="rejected",       │
+              │       endpoint=校验接口, field_names=(), encrypted=())  │
               ├─ GET user/?_c=login&_a=checkUser&user=<登录名>          │
               │    └─ JSONP {state,data}，data = encryptCode            │
               ├─ _build_web_payload:                                    │
               │    encode_4399(password, code) → login_password/         │
               │    relogin_pwd；cid=3000/qq/true_name/sfz/encrypt=1    │
-              ├─ POST user/?_c=reg（body=字段，query=jsoncallback）     │
+              ├─ GET user/?_c=reg&jsoncallback=<cb>&<query>             │
+              │    （字段全在 query；_web_get_reg 用 get_once 单次）     │
               │    └─ _classify_web_response: state → code 200/360 →  │
-              │       msg → 登录 Cookie → unknown                     │
+              │       限流 msg → 其它 msg → 登录 Cookie → unknown      │
               ├─ code=200 且给了 captcha 回调（最多 N 轮）：             │
               │   取图 /util/?_c=code&t=reg → captcha(bytes) →         │
-              │   verifyCode（state=true 才继续）→ 带 chk_code         │
-              │   重提交 user/?_c=reg → success                       │
+              │   verifyCode（state=true 才继续）→ 重新 GET checkUser  │
+              │   取 encryptCode → 重新 encode_4399 → GET 重提交      │
+              │   user/?_c=reg&…&chk_code=<code> → success             │
               └─ 成功且 verify=True：同会话 GET u.4399.com 复核          │
         ▲
         └── 外层限流退避：kind=="throttled" 时按 throttle_retries 整体重跑
@@ -519,15 +531,15 @@ check_username(name)
 
 ## 7. 工程质量配置
 
-- `pyproject.toml`：版本动态读取 `gen4399.__version__`；`requires-python >= 3.15`；
+- `pyproject.toml`：版本动态读取 `gen4399.__version__`；`requires-python >= 3.14`；
   零运行时依赖；`dev` extra 包含 pytest / pytest-cov / coverage / ruff / mypy /
   hypothesis / build / twine；`[tool.coverage.run] branch=true`、
   `[tool.coverage.report] fail_under = 90`；ruff 规则 `E4/E7/E9/F`；
   mypy `check_untyped_defs/no_implicit_optional/warn_redundant_casts`。
-- `.github/workflows/ci.yml`：Python 3.15 矩阵；ruff 硬门禁；mypy
+- `.github/workflows/ci.yml`：Python 3.14 矩阵；ruff 硬门禁；mypy
   `continue-on-error`；pytest；`coverage run --branch -m pytest` +
   `coverage report`；`pytest --doctest-modules gen4399`；`build` + `twine check`。
-- `.github/workflows/python.yml`：Python 3.15；安装包与 pytest/hypothesis；
+- `.github/workflows/python.yml`：Python 3.14；安装包与 pytest/hypothesis；
   pytest；离线自检（`--version`、生成、校验、`len(gen4399.__all__)`）。
 - `.pre-commit-config.yaml`：ruff、ruff-format、trailing-whitespace、
   end-of-file-fixer、check-yaml、check-toml、check-added-large-files。
@@ -557,7 +569,10 @@ check_username(name)
 - `SubmitResult` 只含 Cookie 名字与字段名字，`final_url` 去掉 query/fragment，
   `proxy` 打码；`to_dict()` 可安全落盘；
 - 真实提交（显式调用 `submit_registration()` 或运行 submit/batch/make_account）才会
-  发送姓名/身份证与注册 POST；`prepare_registration()` 只准备、不发送；
+  发送姓名/身份证与注册请求；`prepare_registration()` 只准备、不发送；
+- `web` 的注册请求是 GET，`true_name`/`sfz`（以及 `login_name`、`qq`）会出现在 URL
+  query 中，可能被服务端/代理日志记录；`final_url` 和日志工具去掉 query 只能约束
+  本库的结果对象，不能消除对端日志风险。`unified` 的实名仍在 POST body 内（AES）；
 - 真实提交的 PII 只发往 4399 官方端点（除非显式配置代理）；`sec=1` 时先经前端
   同款 AES 加密——但口令公开，**不构成机密性保护**；
 - `--account` 与 `scripts/make_account.py` 会输出/保存明文密码（这是它们的设计
@@ -690,9 +705,10 @@ python -m gen4399 rules
 - 分层干净、单向依赖、`__init__` 门面 + 46 个 `__all__` 名字、`py.typed`；
 - 纯标准库实现 AES/DES 与远程/提交层，运行时零依赖；
 - 远程层有重试策略对象、抖动、`Retry-After`、总预算、结构化错误、HTML 解析健壮性、
-  结构化可用性结果，以及 CookieJar 会话 + 单次 POST；
+  结构化可用性结果，以及 CookieJar 会话 + 单次注册请求（web GET 用 `get_once()`、unified POST 单次）；
 - 库不会自行提交（`prepare` 只准备；显式调用或运行 submit/batch/make_account 即
-  提交）、注册 POST 单次（限流明确未建号才整体重试）、结果对象脱敏、只发往 4399
+  提交）、注册请求不自动重试（web 注册 GET 用 `get_once()`、unified 注册 POST
+  单次；限流明确未建号才整体重试）、结果对象脱敏、只发往 4399
   官方端点；
 - 验证码支持两条路径，内置 60×30 模板识别器与 web 自学习字库，并提供人工/外部
   命令/自动回退；
@@ -712,7 +728,7 @@ python -m gen4399 rules
 - 规则与提交协议都依赖 4399 前端，天然会过期；`verify_rules.py` 只是关键词冒烟。
 
 **一句话**：这是一个「小而完整」的领域工具库——核心规则/表单/远程/编排设计扎实，
-提交与验证码能力覆盖 web/unified 两条路径，并把边界（不自动提交、POST 单次、
+提交与验证码能力覆盖 web/unified 两条路径，并把边界（不自动提交、注册请求不重试、
 成功判定启发式、PII 处理差异、CLI 限制）写在文档里；后续最值得做的是收敛 CLI 双模式
 与统一 PII 打码，并持续核对提交协议（字段、端点与加密开关）。
 

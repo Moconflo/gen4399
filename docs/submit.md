@@ -22,10 +22,10 @@
 | | `web`（web.4399.com 用户中心） | `unified`（ptlogin 统一注册） |
 |---|---|---|
 | 注册页 | `https://web.4399.com/user/reg.php` | `https://u.4399.com/register.html` / 弹窗 |
-| 提交接口 | `POST https://web.4399.com/user/?_c=reg`（浏览器用 JSONP GET） | `POST https://ptlogin.4399.com/ptlogin/register.do` |
-| 前置请求 | `GET /user/?_c=login&_a=checkUser` 取 `encryptCode` | `GET /ptlogin/regFrame.do` 取隐藏域/Cookie |
+| 提交接口 | `GET https://web.4399.com/user/?_c=reg`（JSONP；字段在 query） | `POST https://ptlogin.4399.com/ptlogin/register.do` |
+| 前置请求 | `GET /user/reg.php` → `GET /user/?_c=reg&_a=checkUser&type=user` 校验用户名 → `GET /user/?_c=login&_a=checkUser` 取 `encryptCode` | `GET /ptlogin/regFrame.do` 取隐藏域/Cookie |
 | 密码加密 | `encode_4399()`：DES/3DES-ECB + 零填充 + `0x`+hex | `encrypt_aes()`：AES-256-CBC（CryptoJS 口令模式） |
-| 其他 PII | `true_name` / `sfz` **明文**在 HTTPS POST body | 默认 `realname`/`idcard` 一起 **AES 加密**（`UNIFIED_SEND_REALNAME=True`） |
+| 其他 PII | `true_name` / `sfz` **明文**在 GET query（URL/代理日志可见） | 默认 `realname`/`idcard` 一起 **AES 加密**（`UNIFIED_SEND_REALNAME=True`） |
 | 响应格式 | JSONP `{state, code, msg, validateState}` | HTML（`<div id="Msg">` / `isAutoRegSuccess` / Cookie） |
 | 本库加密字段 | `login_password`、`relogin_pwd`（DES） | 默认 `password`、`passwordveri`、`realname`、`idcard`（AES） |
 | 图形验证码 | `code=200` → 取图/识别/`verifyCode`/带 `chk_code` 重提交 | 响应重渲染出 `inputCaptcha` + `captchaId` 时取图/识别/带 `inputCaptcha` 重提交 |
@@ -33,10 +33,10 @@
 | 当前默认路径 | `prepare_registration()` 默认 `web`；legacy `--submit` 默认 `web` | `submit` 子命令 / `batch` / `make_account.py` 默认 `unified` |
 
 > **PII 取舍**：`web` 路径的密码只有页面同款 DES（公开算法，无现代机密性），
-> 姓名/身份证是明文（HTTPS 保护传输，但服务端可见）。`unified` 路径的
+> 姓名/身份证是明文放在 GET query（URL；可能进入服务端/代理日志）。`unified` 路径的
 > 姓名/身份证与密码都走 AES-256-CBC，**PII 处理相对更好**；但 AES 口令公开
 > 在前端 JS 中，AES 本身同样不构成机密性保护。两条路径的真实提交都由调用方
-> 显式触发（调用 API 或运行 submit 类命令即发送注册 POST）；`prepare_registration()`
+> 显式触发（调用 API 或运行 submit 类命令即发送注册请求）；`prepare_registration()`
 > 只准备数据，不提交。
 
 ---
@@ -47,17 +47,24 @@
 
 | 步骤 | 请求 | 作用 |
 |---|---|---|
-| 1 | `GET https://web.4399.com/user/?_c=login&_a=checkUser&user=<登录名>&jsoncallback=<cb>&_=<ms>` | 返回 JSONP `{state,data,url}`；`data` 是密码加密 key（`encryptCode`） |
-| 2 | 本地 `encode_4399(password, data)` | 分别加密 `login_password` / `relogin_pwd` |
-| 3 | `POST https://web.4399.com/user/?_c=reg&jsoncallback=<cb>` | 表单体提交（见 1.3），响应 JSONP |
-| 4 | 解析 `{state, code, msg, validateState}` | 成功/验证码/失败判定（见 1.4） |
-| 5 | 若 `code=200`：`GET https://web.4399.com/util/?_c=code&t=reg&_=<ms>` | 取图形验证码图片，并绑定当前会话 |
-| 6 | 调用方/内置识别器识别 → `GET .../_a=verifyCode&code=<code>&jsoncallback=<cb>&_=<ms>` | `{"state":true}` 表示验证码通过；`{"state":false}` 表示错误 |
-| 7 | `POST https://web.4399.com/user/?_c=reg&jsoncallback=<cb>`，body 额外带 `chk_code=<code>` | 带验证码重提交；成功后返回 `state=true` 并下发登录 Cookie |
+| 1 | `GET https://web.4399.com/user/reg.php` | 加载注册页（RemoteError 会被忽略，继续后续步骤） |
+| 2 | `GET https://web.4399.com/user/?_c=reg&_a=checkUser&type=user&user=<登录名>&jsoncallback=<cb>&_=<ms>` | 提交前用户名校验（浏览器 `validateUser` 调用）；`state=true` 才继续，否则 `kind="rejected"` |
+| 3 | `GET https://web.4399.com/user/?_c=login&_a=checkUser&user=<登录名>&jsoncallback=<cb>&_=<ms>` | 返回 JSONP `{state,data,url}`；`data` 是密码加密 key（`encryptCode`） |
+| 4 | 本地 `encode_4399(password, data)` | 分别加密 `login_password` / `relogin_pwd` |
+| 5 | `GET https://web.4399.com/user/?_c=reg&jsoncallback=<cb>&cid=3000&…` | 注册请求；表单字段全部在 query（见 1.3），响应 JSONP |
+| 6 | 解析 `{state, code, msg, validateState}` | 成功/验证码/失败判定（见 1.4） |
+| 7 | 若 `code=200`：`GET https://web.4399.com/util/?_c=code&t=reg&_=<ms>` | 取图形验证码图片，并绑定当前会话 |
+| 8 | 调用方/内置识别器识别 → `GET .../_a=verifyCode&code=<code>&jsoncallback=<cb>&_=<ms>` | `{"state":true}` 表示验证码通过；`{"state":false}` 表示错误 |
+| 9 | 验证通过后：重新 `GET _c=login&_a=checkUser` 取 `encryptCode` → 重新 `encode_4399` → 重新组装 payload 并加 `chk_code=<code>` → `GET /user/?_c=reg&jsoncallback=<cb>&…` | 带验证码重提交；成功后返回 `state=true` 并下发登录 Cookie |
 
-浏览器原流程第 3 步是 **JSONP GET**，所有字段都在 URL query 里。本库改用
-**POST 表单体**（`jsoncallback` 仍放 query，服务端历史记录中同样接受），
-避免姓名/身份证进入 URL 日志。`cid` 固定 `3000`。
+浏览器注册请求本身是 **JSONP GET**，所有字段都在 URL query 里。本库现在也与浏览器
+一致，用 `GET /user/?_c=reg&jsoncallback=<cb>&<query>` 提交（`jsoncallback` 由
+`jsonp_callback()` 生成）；`cid` 固定 `3000`。字段因此会出现在 URL 中，不能像把
+数据放在请求体那样避免 URL 日志（见第 4 节）。
+
+用户名校验失败时，`submit_web()` 直接返回 `kind="rejected"`，`endpoint` 是
+`WEB_VALIDATE_USER_API`（用户名校验接口），`field_names` / `encrypted_fields` 为空，
+**不会发送注册 GET**。
 
 会话要点：验证码图、`verifyCode`、重提交**必须在同一个会话**里（CookieJar 中带
 `WEBSESSION`），否则服务端不认这张验证码。`submit_registration()` 的 web 流程
@@ -88,7 +95,7 @@ key  = encryptCode ASCII 字节：
 仅用于构造 4399 期望的表单字段。空明文按 JS 行为返回 `"0x"`；`key` 含非 ASCII
 字符会抛 `DesError`；`key` 为空会抛 `ValueError`。
 
-### 1.3 提交字段（POST body）
+### 1.3 提交字段（GET query）
 
 | 字段 | 本库取值 | 说明 |
 |---|---|---|
@@ -97,15 +104,15 @@ key  = encryptCode ASCII 字节：
 | `login_password` | `encode_4399(bundle.password, encryptCode)` | DES/3DES 密文 |
 | `relogin_pwd` | 同上 | 确认密码，与密码用相同 key 独立加密 |
 | `qq` | `bundle.qq or ""` | 选填，用于找回 |
-| `true_name` | `bundle.realname` | **明文**（HTTPS body） |
-| `sfz` | `bundle.idcard` | 18 位身份证，**明文**（HTTPS body） |
+| `true_name` | `bundle.realname` | **明文**（GET query） |
+| `sfz` | `bundle.idcard` | 18 位身份证，**明文**（GET query） |
 | `encrypt` | `1` | 表示密码为密文 |
 | `chk_code` | 验证码文本 | **只在验证码重提交时出现**；首次提交不带 |
-| `jsoncallback` | `gen4399reg_*` | 放 query，服务端据此返回 JSONP |
+| `jsoncallback` | `gen4399reg_*` | 与字段一起放 query，服务端据此返回 JSONP |
 
 > 浏览器端的协议勾选框 `agree` 没有 `name`，不会随表单提交；本库同样不发。
 > 注意：`prepare_registration()` 的 `bundle.fields` 是**表单定义字段**（含
-> `agree`），不是这里的 POST payload；`SubmitResult.field_names` 才是实际提交
+> `agree`），不是这里的注册请求 payload；`SubmitResult.field_names` 才是实际提交
 > 字段名。
 >
 > `SubmitResult.field_names` 记录的是首次提交的字段名，通常不含 `chk_code`
@@ -123,24 +130,22 @@ key  = encryptCode ASCII 字节：
 | 4 | `msg` 命中限流文案 | `throttled` | `False` |
 | 5 | `msg` 非空 | `rejected` | `False`（message 为服务端文案） |
 | 6 | 提交后出现登录 Cookie | `success` | `True` |
-| 7 | 其它 / 响应不是 JSONP | `unknown` | `False`（POST 已发出，结果不确定） |
+| 7 | 其它 / 响应不是 JSONP | `unknown` | `False`（注册 GET 已发出，结果不确定） |
 
 补充说明：
 
 - 只有 `code == 200` 会触发图形验证码重试；`360` 是手机验证码，本库不处理。
 - `state == false` 且 `code == 200` 时，`SubmitResult.kind` 为 `captcha`；
   未提供 `captcha` 回调就直接返回，不重试。
-- 非 JSONP 响应（例如 HTML 错误页）会让 POST 结果无法解析，记为 `unknown`，
+- 非 JSONP 响应（例如 HTML 错误页）会让注册请求结果无法解析，记为 `unknown`，
   并附带页面可见文本摘要（已脱敏）。
 - 限流判定复用 `_THROTTLE_RE`：`请稍后再试`、`稍后再试`、`操作过于频繁`、
   `访问频繁`、`lastFalse limit` 等。
 
-历史抓包（2026-11-08，仅作当次证据）：
+历史抓包（2026-11-08，仅作当次证据；请求行按当前 GET 结构重写，响应对应历史抓包）：
 
 ```text
-POST https://web.4399.com/user/?_c=reg&jsoncallback=gen4399reg_<cb>
-body: cid=3000&login_name=<账号>&login_password=0x…&relogin_pwd=0x…&qq=&
-      true_name=<姓名>&sfz=<测试夹具>&encrypt=1
+GET https://web.4399.com/user/?_c=reg&jsoncallback=gen4399reg_<cb>&cid=3000&login_name=<账号>&login_password=0x…&relogin_pwd=0x…&qq=&true_name=<姓名>&sfz=<测试夹具>&encrypt=1
 → 200 application/javascript
   gen4399reg_<cb>({"state":false,"code":200,"msg":"注册异常，需校验验证码"})
 ```
@@ -150,19 +155,20 @@ body: cid=3000&login_name=<账号>&login_password=0x…&relogin_pwd=0x…&qq=&
 
 ### 1.5 图形验证码协议
 
-首次 `POST /user/?_c=reg` 常返回：
+首次注册 GET（`/user/?_c=reg`）常返回：
 
 ```json
 {"state": false, "code": 200, "msg": "注册异常，需校验验证码"}
 ```
 
-这表示服务端要求**图形验证码**（风控），必须按顺序完成下面 3 步，且全程同一会话：
+这表示服务端要求**图形验证码**（风控），必须按顺序完成下面 4 步，且全程同一会话：
 
 | 步骤 | 请求 | 说明 |
 |---|---|---|
 | 1. 取图 | `GET https://web.4399.com/util/?_c=code&t=reg&_=<毫秒时间戳>` | 返回图片（历史记录为 `image/png`、150×45）；响应绑定 `WEBSESSION`，必须与后续请求同会话 |
 | 2. 校验 | `GET https://web.4399.com/user/?_c=reg&_a=verifyCode&jsoncallback=<cb>&code=<识别结果>&_=<毫秒>` | JSONP：`{"state":true}` = 通过；`{"state":false}` = 错误（可带 `msg`） |
-| 3. 重提交 | `POST https://web.4399.com/user/?_c=reg&jsoncallback=<cb>`，body 在 1.3 字段基础上加 `chk_code=<识别结果>` | 成功后返回 `state=true` 并下发登录 Cookie |
+| 3. 重新取 key + 重新加密 | `GET /user/?_c=login&_a=checkUser&user=<登录名>&jsoncallback=<cb>&_=<毫秒>` → 本地 `encode_4399(password, 新 encryptCode)` | 浏览器验证码通过后会重新走 `submitForm`；重新取 `encryptCode` 并重新加密 `login_password`/`relogin_pwd` |
+| 4. 重提交 | `GET https://web.4399.com/user/?_c=reg&jsoncallback=<cb>&…&chk_code=<识别结果>`，query 在 1.3 字段基础上加 `chk_code=<识别结果>` | 成功后返回 `state=true` 并下发登录 Cookie |
 
 `CaptchaSolver` 接口：
 
@@ -174,7 +180,8 @@ CaptchaSolver = Callable[[bytes], str]   # 入参：验证码图片原始字节�
 - `captcha_attempts` 默认 `3`，必须 `>= 1`；每一轮都**重新取图**。
 - 识别结果为空串 → 跳过 `verifyCode`，直接进入下一轮（仍消耗一轮）。
 - `verifyCode` 不通过 → 重新取图，进入下一轮。
-- `verifyCode` 通过 → 带 `chk_code` 重提交；若服务端仍返回 `code=200`，继续下一轮。
+- `verifyCode` 通过 → **重新取 `encryptCode`、重新加密、重新组装 payload**，再带
+  `chk_code` 的 GET 重提交；若服务端仍返回 `code=200`，继续下一轮。
 - 实际轮次写入 `SubmitResult.captcha_attempts`；成功后 message 形如
   「web 注册成功（第 N 轮验证码后通过；…）」。
 - 未提供 `captcha` 回调且服务端要求验证码：`kind="captcha"`，message 提示
@@ -246,8 +253,7 @@ GET https://web.4399.com/user/?_c=reg&_a=verifyCode&jsoncallback=gen4399vc_<cb>&
 → 通过：gen4399vc_<cb>({"state":true})
 → 错误：gen4399vc_<cb>({"state":false})
 
-POST https://web.4399.com/user/?_c=reg&jsoncallback=gen4399reg_<cb>
-body: …（同首次）…&chk_code=<code>
+GET https://web.4399.com/user/?_c=reg&jsoncallback=gen4399reg_<cb>&…&chk_code=<code>
 → 200 application/javascript
   gen4399reg_<cb>({"state":true,"code":300,"msg":"","validateState":"2","toUrl":"/hall.html"})
   Set-Cookie: Puser=…; Pauth=…; Pauths=…; Pnick=…; ck_accname=…（值不记录）
@@ -509,10 +515,11 @@ POST https://ptlogin.4399.com/ptlogin/register.do
 
 - **准备与提交分离，调用即提交**：库不会自行提交；`prepare_registration()` 只准备
   数据。显式调用 `submit_registration()`，或运行 `gen4399 submit` / `gen4399 batch` /
-  `scripts/make_account.py`，都会直接发送注册 POST；调用前请确认身份与协议。
-- **提交会联网**：`unified` 先 GET `regFrame.do`，`web` 先 GET `checkUser`（只带
-  用户名），随后发送注册 POST；需要用户名查重时还会调用 `isExist.do`。完全离线
-  环境无法完成提交（`--offline` 只能跳过查重）。
+  `scripts/make_account.py`，都会直接发送注册请求；调用前请确认身份与协议。
+- **提交会联网**：`web` 依次 GET `reg.php`、用户名校验、`checkUser`（取
+  `encryptCode`），再 GET `user/?_c=reg&jsoncallback=<cb>&<query>`；`unified` 先
+  GET `regFrame.do`，随后 POST `register.do`。需要用户名查重时还会调用 `isExist.do`。
+  完全离线环境无法完成提交（`--offline` 只能跳过 prepare 阶段的查重）。
 - **图形验证码**：`captcha` 回调由调用方提供，或使用库内置的模板识别器 /
   自学习字库 / 人工 / 外部命令组合。库内置识别器按 4399 的 60×30 模板或 web
   的 150×45 字库识别图片；协议上的「取图 → 识别 → verifyCode/重提交」是 4399
@@ -530,16 +537,19 @@ POST https://ptlogin.4399.com/ptlogin/register.do
 - **PII 流向**：只发往 4399 官方端点（`ptlogin.4399.com` / `web.4399.com`），
   不经过任何第三方服务器（除非你显式配置了代理）。`unified` 的 AES 与 `web` 的
   DES 都是公开算法/口令，**不提供机密性保护**。`unified` 默认发送
-  `realname`/`idcard`（与密码一起 AES 加密）；`web` 的 `true_name`/`sfz` 是明文
-  （HTTPS body）。
+  `realname`/`idcard`（与密码一起 AES 加密）；`web` 的 `true_name`/`sfz`（以及
+  `login_name`/`qq`）是明文（GET query，URL/代理日志可见）。
 - **代理会改变 PII 的信任边界**：配置 `--proxy` / `--proxy-file` 后，请求会经过
   第三方代理；由于加密口令/算法公开，代理运营者等同于能看到明文姓名/身份证/
   密码。只在完全信任的代理上使用，或干脆直连。
-- **注册 POST 不自动重试**：超时 / 5xx / 429 均直接抛错，防止重复注册。
-  `throttled` 是唯一例外：服务端明确表示限流、不会建号，`submit_registration`
-  默认整体退避重试 1 次（`throttle_retries=1`，首次等 `throttle_backoff=20` 秒，
-  之后翻倍；传 0 关闭）。图形验证码的「重提交」只在 `verifyCode` 通过后发生
-  （web），或按 `captchaId` 页面流程发生（unified），最多 `captcha_attempts` 轮。
+- **注册请求不自动重试**：web 的注册 GET 用 `RemoteSession.get_once()`、unified 的
+  注册 POST 也只尝试一次；超时 / 5xx / 429 均直接抛错，防止重复提交。普通只读 GET
+  （reg.php、用户名校验、encryptCode、验证码图、verifyCode、unified 的 regFrame）
+  仍按 GET 重试策略执行。`throttled` 是唯一例外：服务端明确表示限流、不会建号，
+  `submit_registration` 默认整体退避重试 1 次（`throttle_retries=1`，首次等
+  `throttle_backoff=20` 秒，之后翻倍；传 0 关闭）。图形验证码的「重提交」只在
+  `verifyCode` 通过后发生（web，且会重新取 `encryptCode`、重新加密），或按
+  `captchaId` 页面流程发生（unified），最多 `captcha_attempts` 轮。
 - **遵守 ToS**：4399 用户协议/用户守则禁止未经许可的自动化注册与批量操作；
   是否允许脚本提交请自行确认。
 - **脱敏**：结果对象与日志不含明文密码、身份证或 Cookie 值；
@@ -556,14 +566,15 @@ POST https://ptlogin.4399.com/ptlogin/register.do
 | 项 | 说明 |
 |---|---|
 | 历史建号结果 | 2026-11-08 的记录中 web/unified 两条路径都曾成功；只代表当次 HTTP 响应/账号创建，不是当前保证 |
-| 历史 `web` 图形验证码流程 | 记录中走通过 `code=200 → 取图 → 识别 → verifyCode → chk_code`；当前代码仍按此实现 |
+| 历史 `web` 图形验证码流程 | 记录中走通过 `code=200 → 取图 → 识别 → verifyCode → chk_code`；当前代码还会在 verifyCode 通过后重新取 `encryptCode`、重新加密再提交 |
+| `web` 用户名校验失败 | 返回 `kind="rejected"`、`endpoint` 是用户名校验接口、`field_names` / `encrypted_fields` 为空，不发送注册 GET |
 | 历史实名绑定拒绝 | 记录中返回 `msg="姓名身份证不匹配"`，无法区分已绑定与实名不通过 |
 | 历史 unified 空白提示页 | 记录为 13 个隐藏域导致，按 `UNIFIED_DROP_FIELDS` 剔除后正常；当前代码无条件剔除 |
 | 字段数 | 历史抓包下默认 23 个、关实名 21 个；实际以服务端 `regFrame.do` 返回的 hidden 集合为准 |
 | `web` 手机验证码（`code=360`） | 本库归为 `captcha`，不做自动处理 |
 | `web` 的 `validateState` 语义 | 非 `2` 时仅作提示；其余语义未验证 |
 | unified 图形验证码重试 | 代码按 `captchaId` 页面流程实现；重试 payload 的实名字段以响应页 hidden 为准（见 2.6） |
-| 浏览器 JSONP GET vs 本库 POST body | 历史记录中服务端均接受；当前实现仍用 POST body |
+| 浏览器 JSONP GET vs 本库 GET | 当前实现与浏览器一致：字段全部在 query，`jsoncallback` 由本库生成；注册 GET 用 `get_once()`，不自动重试 |
 | `appId` / `level` 其他取值 | 只验证了拉表单；未逐一验证提交效果 |
 | 实名/身份证服务端核验细节 | 未纳入本库 |
 | 验证码图片样式/有效期、风控升级、频率限制 | 以服务端实际下发为准；限流被识别为 `throttled` |
@@ -577,8 +588,8 @@ POST https://ptlogin.4399.com/ptlogin/register.do
 
 | 文件 | 内容 |
 |---|---|
-| `gen4399/submit/__init__.py` | `submit_registration()`、提交常量（`ENCRYPTED_FIELDS`、`UNIFIED_DROP_FIELDS`、`UNIFIED_SEND_REALNAME`、web 端点）、`_build_payload()`、限流退避 |
-| `gen4399/submit/web.py` | web 路径：`checkUser` 取 key、DES 加密、JSONP 判定、图形验证码重提交、`verify_account()` 调用 |
+| `gen4399/submit/__init__.py` | `submit_registration()`、提交常量（`ENCRYPTED_FIELDS`、`UNIFIED_DROP_FIELDS`、`UNIFIED_SEND_REALNAME`、web 端点含 `WEB_REG_PAGE_URL` / `WEB_VALIDATE_USER_API`）、`_build_payload()`、限流退避 |
+| `gen4399/submit/web.py` | web 路径：GET 注册页、GET 用户名校验、`checkUser` 取 key、DES 加密、GET JSONP 判定、验证码校验后重新取 key/重新加密再 GET 重提交、`verify_account()` 调用 |
 | `gen4399/submit/unified.py` | unified 路径：拉表单、AES、验证码重提交、响应分类 |
 | `gen4399/submit/_common.py` | 账号复核、登录 Cookie 名单、JSONP 回调、参数校验、验证码反馈 |
 | `gen4399/_submit_types.py` | `SubmitResult`、`SubmitError`、结果工厂、脱敏/文本工具、`mask_proxy()` |
@@ -591,7 +602,7 @@ POST https://ptlogin.4399.com/ptlogin/register.do
 | `gen4399/_web_captcha_seed.json` | web 字库种子：29 个字符 / 414 个字形 |
 | `gen4399/_aes.py` | `encrypt_aes()` / `decrypt_aes()`（CryptoJS 兼容 AES-256-CBC） |
 | `gen4399/_des.py` | `encode_4399()`（DES/3DES-ECB） |
-| `gen4399/remote/_http.py` | `RemoteSession`（CookieJar，GET 重试 / POST 单次）、`parse_registration_form()`、`HttpResponse`、`RegFormSnapshot` |
+| `gen4399/remote/_http.py` | `RemoteSession`（CookieJar；普通 GET 按策略重试、`get_once()` 单次注册 GET、POST 单次）、`parse_registration_form()`、`HttpResponse`、`RegFormSnapshot` |
 | `gen4399/cli.py` | `submit` 子命令、legacy `--submit/--app-id/--level`、验证码与传输选项 |
 | `gen4399/__init__.py` | 顶层导出（`submit_registration`、`SubmitResult`、`SubmitError`、`CaptchaSolver`、`CaptchaSolverError` 等）；常量仍从 `gen4399.submit` 取 |
 | `gen4399/constants.py` | 规则/端点/字段策略常量再导出 |
@@ -657,7 +668,7 @@ python scripts/make_account.py --form-path web --captcha-learn
 ### 批量提交与相关 CLI 的当前行为
 
 - `gen4399 batch` 默认 `--form-path unified`；调用即提交（每个身份都会发送注册
-  POST）。
+  请求；web 用 GET，unified 用 POST）。
 - 账号落盘/断点续跑：CLI 用 `--output-file FILE` 传给 `run_batch(output=...)`，
   也可用 Python API `run_batch(..., output="accounts.json")`；`--output DIR` 另写
   汇总 `batch.json`（0600）。

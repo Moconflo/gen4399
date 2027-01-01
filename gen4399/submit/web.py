@@ -1,14 +1,15 @@
 """web 路径（``web.4399.com``，DES 加密 + JSONP 响应）。
 
-流程：GET ``checkUser`` 取 ``encryptCode`` → 用 ``encode_4399``（DES）加密
-``login_password`` / ``relogin_pwd`` → POST ``/?_c=reg``（JSONP，按
+流程：GET 注册页 → GET ``_c=reg&_a=checkUser`` 前置校验用户名（type=user）→
+GET ``_c=login&_a=checkUser`` 取 ``encryptCode`` → 用 ``encode_4399``（DES）加密
+``login_password`` / ``relogin_pwd`` → GET ``/?_c=reg&jsoncallback=?``（JSONP，按
 ``state/code/msg`` 判定）→ 默认成功后 GET ``https://u.4399.com/`` 复核账号。
 
 服务端返回 ``code=200``（风控要求图形验证码）时，若提供了 ``captcha`` 回调，
-则「GET 150×45 验证码图 → 识别 → GET ``verifyCode`` 校验 → 带 ``chk_code``
-重提交」，最多 ``captcha_attempts`` 轮（默认 3）。校验结果会通过
-:func:`gen4399.submit._common.notify_captcha_feedback` 回告给支持自学习的
-识别器。注册 POST 只发一次、不自动重试。
+则「GET 150×45 验证码图 → 识别 → GET ``verifyCode`` 校验 → **重新取 encryptCode
+并重新加密** → 带 ``chk_code`` 重提交」，最多 ``captcha_attempts`` 轮（默认 3）。
+校验结果会通过 :func:`gen4399.submit._common.notify_captcha_feedback` 回告给
+支持自学习的识别器。注册请求只发一次、不自动重试。
 """
 
 from __future__ import annotations
@@ -29,11 +30,13 @@ from .._submit_types import (
 )
 from ..registration import RegistrationBundle
 from ..transport import TransportOptions
-from ..remote import RemoteParseError, RetryPolicy, _http
+from ..remote import RemoteError, RemoteParseError, RetryPolicy, _http
 from . import (
     WEB_CAPTCHA_API,
     WEB_CHECK_USER_API,
     WEB_REG_API,
+    WEB_REG_PAGE_URL,
+    WEB_VALIDATE_USER_API,
     WEB_VERIFY_CODE_API,
     _WEB_ENCRYPTED_FIELDS,
     ResponseHook,
@@ -48,21 +51,46 @@ from ._common import (
 __all__ = ["submit_web"]
 
 
-def _web_post_reg(
+def _web_get_reg(
     session: "_http.RemoteSession",
     payload: dict[str, str],
     on_response: ResponseHook | None,
 ) -> "_http.HttpResponse":
-    """发送一次 web 注册 POST（**单次**，不自动重试；限流退避改由调用方做）。
+    """发送一次 web 注册 GET（JSONP；**单次**，不自动重试）。
 
+    浏览器通过 ``$.getJSON`` 以 GET 提交表单字段；字段走 query，不放在请求体。
     JSONP 回调名用 :func:`jsonp_callback` 现生成；``on_response`` 若给了就在
-    POST 之后调用（回调抛异常会向上传播，此时 POST 已发出）。
+    GET 之后调用（回调抛异常会向上传播，此时 GET 已发出）。
     """
-    endpoint = f"{WEB_REG_API}&jsoncallback={jsonp_callback('gen4399reg')}"
-    response = session.post(endpoint, payload)
+    params = dict(payload)
+    params["jsoncallback"] = jsonp_callback("gen4399reg")
+    endpoint = f"{WEB_REG_API}&{urllib.parse.urlencode(params)}"
+    # 注册 GET 可能已建号，必须单次尝试，不能走会话的 GET 重试策略
+    get_once = getattr(session, "get_once", None)
+    response = get_once(endpoint) if get_once is not None else session.get(endpoint)
     if on_response is not None:
         on_response(response)
     return response
+
+
+def _web_validate_username(
+    session: "_http.RemoteSession", username: str
+) -> tuple[bool, str, "_http.HttpResponse"]:
+    """提交前调用浏览器同款用户名校验（``_c=reg&_a=checkUser&type=user``）。"""
+    query = urllib.parse.urlencode({
+        "jsoncallback": jsonp_callback("gen4399val"),
+        "type": "user",
+        "user": username,
+        "_": str(int(time.time() * 1000)),
+    })
+    response = session.get(f"{WEB_VALIDATE_USER_API}&{query}")
+    try:
+        data = _parse_jsonp(response.body)
+    except RemoteParseError:
+        excerpt = _page_excerpt(response.body, limit=60) or "校验响应无法解析"
+        return False, excerpt, response
+    msg = str(data.get("msg") or "").strip()
+    return bool(data.get("state")), msg, response
 
 
 def _web_step(
@@ -73,7 +101,7 @@ def _web_step(
     """解析一次 web 注册响应。
 
     先去掉响应里可能回显的 PII 再解析 JSONP；解析失败时返回
-    ``kind="unknown"`` 并提示 POST 已发出、结果未知（附页面摘要）。
+    ``kind="unknown"`` 并提示注册请求已发出、结果未知（附页面摘要）。
 
     Returns:
         ``(kind, ok, message, needs_image_captcha)``。
@@ -86,7 +114,7 @@ def _web_step(
     except RemoteParseError:
         excerpt = _page_excerpt(body)
         message = (
-            "web 提交响应无法解析（POST 已发送，结果未知），"
+            "web 提交响应无法解析（注册请求已发送，结果未知），"
             "请登录 https://u.4399.com/ 确认"
         )
         if excerpt:
@@ -168,19 +196,22 @@ def submit_web(
     verify: bool = True,
     transport: "TransportOptions | None" = None,
 ) -> SubmitResult:
-    """web 路径：checkUser 取 key → DES 加密密码 → POST /user/?_c=reg。
+    """web 路径：校验用户名 → checkUser 取 key → DES 加密密码 → GET /user/?_c=reg。
+
+    先加载注册页并调用浏览器同款的 ``_c=reg&_a=checkUser&type=user`` 用户名校验，
+    再取 encryptCode 并用 GET（JSONP）提交注册。
 
     服务端返回 ``code=200``（风控要求图形验证码）时，若提供了 ``captcha``
-    回调，则走「拉图 → 识别 → verifyCode 校验 → 带 ``chk_code`` 重提交」，
-    最多 ``captcha_attempts`` 轮（默认 3）。每轮校验结果都会回告给带
-    ``feedback`` 的识别器（自学习字库据此积累样本）。
+    回调，则走「拉图 → 识别 → verifyCode 校验 → 重新取 encryptCode 并重新加密
+    → 带 ``chk_code`` 重提交」，最多 ``captcha_attempts`` 轮（默认 3）。每轮
+    校验结果都会回告给带 ``feedback`` 的识别器（自学习字库据此积累样本）。
 
     Args:
         bundle: 待提交的 :class:`~gen4399.registration.RegistrationBundle`。
         timeout: 单次请求超时（秒）；仅在没有 ``transport`` 时用于新建会话。
-        retry_policy: 只作用于 GET；注册 POST 不重试。
+        retry_policy: 只作用于 GET；注册请求不重试。
         started: 调用方记录的 ``time.monotonic()`` 起点，用于填 ``elapsed``。
-        on_response: 注册 POST 响应回调（每次 POST 后调用一次，含验证码重提交）。
+        on_response: 注册 GET 响应回调（每次注册请求后调用一次，含验证码重提交）。
         captcha: 图形验证码识别回调；不传则返回 ``kind="captcha"``。
         captcha_attempts: 验证码最多重试轮数（含重新取图）。
         verify: 成功后是否复核账号（GET ``https://u.4399.com/``）。
@@ -196,8 +227,33 @@ def submit_web(
         if transport is not None
         else _http.RemoteSession(timeout=timeout, policy=retry_policy)
     )
-    # web 流程全程用注册页做 Referer（对齐浏览器行为；后续 POST 也沿用）
-    session.referer = "https://web.4399.com/user/reg.php"
+    # web 流程全程用注册页做 Referer（对齐浏览器行为；后续请求也沿用）
+    session.referer = WEB_REG_PAGE_URL
+    # 浏览器先加载注册页，再在输入用户名时调用 validateUser
+    try:
+        session.get(WEB_REG_PAGE_URL)
+    except RemoteError:
+        pass
+    valid, validate_message, validate_response = _web_validate_username(
+        session, bundle.username
+    )
+    if not valid:
+        return _final_result(
+            bundle,
+            kind="rejected",
+            ok=False,
+            message=f"用户名校验未通过（{validate_message or '服务端拒绝'}）",
+            app_id="",
+            endpoint=WEB_VALIDATE_USER_API,
+            response=validate_response,
+            encrypted=(),
+            field_names=(),
+            login_cookies=present_login_cookies(session),
+            captcha_attempts=0,
+            verified=None,
+            started=started,
+            proxy=mask_proxy(getattr(session, "proxy", None)),
+        )
     encrypt_code = _web_encrypt_code(session, bundle.username)
     payload, encrypted = _build_web_payload(bundle, encrypt_code)
     field_names = tuple(payload)
@@ -211,7 +267,7 @@ def submit_web(
         )
 
     before = set(session.cookies)
-    response = _web_post_reg(session, payload, on_response)
+    response = _web_get_reg(session, payload, on_response)
     kind, ok, message, needs_captcha = _web_step(
         response, bundle, login_cookies_since(before)
     )
@@ -233,9 +289,13 @@ def submit_web(
             message = f"验证码未通过（{reason}），已重新取图重试"
             continue
         before = set(session.cookies)
+        # 浏览器验证码通过后会重新走 submitForm：重新取 encryptCode、重新加密
+        encrypt_code = _web_encrypt_code(session, bundle.username)
+        payload, encrypted = _build_web_payload(bundle, encrypt_code)
+        field_names = tuple(payload)
         retry_payload = dict(payload)
         retry_payload["chk_code"] = code
-        response = _web_post_reg(session, retry_payload, on_response)
+        response = _web_get_reg(session, retry_payload, on_response)
         kind, ok, message, needs_captcha = _web_step(
             response, bundle, login_cookies_since(before)
         )
@@ -252,7 +312,9 @@ def submit_web(
                 "--captcha-zoom 8 人工输入；unified 路径的 60×30 才走 --captcha-matcher"
             )
 
-    verified = _common.verify_account(session, bundle.username) if (ok and verify) else None
+    verified = (
+        _common.verify_account(session, bundle.username) if (ok and verify) else None
+    )
     return _final_result(
         bundle,
         kind=kind,
